@@ -111,7 +111,7 @@ async function buildTask(t) {
   for (let round = 1; round <= CAP; round++) {
     const dev = await agent(devPrompt(t, round, wt, feedback), {
       label: `${(t.area || 'dev').slice(0, 8)}:${t.id}:r${round}`, phase: 'Build', agentType: t.dev_agent || 'pumori:developer', schema: DEV,
-      ...(wt ? {} : { isolation: 'worktree' }),
+      // never isolation: 'worktree' here: start-task makes the task worktree (0.8.2 left this in for round 1)
     })
     if (!dev) { feedback = 'previous developer run died; start again'; continue }
     if (dev.denied) return { task: t.id, status: 'needs_human', stage: 'denied', why: dev.denied, worktree: dev.worktree || wt,

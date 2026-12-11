@@ -2,6 +2,14 @@
 
 Findings from real runs. Fix, then re-run the benchmark to confirm.
 
+## 0.8.3 (2026-12-11): really no app worktree on round 1; empty rounds don't count
+
+- 0.8.2 still passed `isolation: 'worktree'` to the developer on round 1, so the first real run built in an app
+  worktree and left the Pumori-made one unused. Removed: every round now uses `pumori start-task`'s worktree.
+- A round that ends with no commit and no handoff (refused by a guard, agent died) is reused by the next
+  `start-task` instead of counting against the round cap. Tested: three empty starts stay round 1; a commit or
+  a handoff moves to the next round.
+
 ## 0.8.2 (2026-12-11): task worktrees made by Pumori, one gate run, no retry after a refusal
 
 The desktop app now refuses an agent that writes into another session's worktree under `.claude/worktrees`, or

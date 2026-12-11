@@ -1312,7 +1312,14 @@ def cmd_start_task(a):
         cap = int(run_cfg(root)["max_rounds"])
         if ts.get("rounds", 0) >= cap + 2:
             die(f"{a.task} exceeded its round cap ({cap}); the conductor must decide before more rounds")
-        ts["rounds"] = ts.get("rounds", 0) + 1
+        # a round that ended before any commit or handoff (refused by a guard, agent died) doesn't count
+        unused = (ts.get("status") == "in_progress" and ts.get("rounds", 0) > 0 and ts.get("worktree") == str(here)
+                  and not ts.get("round_used") and not git(["rev-list", "main..HEAD"], here).stdout.strip())
+        if unused:
+            log(root, f"{a.task} round {ts['rounds']} reused: the last one left no commit", "developer")
+        else:
+            ts["rounds"] = ts.get("rounds", 0) + 1
+        ts["round_used"] = False
         ts.update({"status": "in_progress", "worktree": str(here), "branch": branch, "updated": now()})
         save_state(root, st)
     t = tasks[a.task]
@@ -1363,6 +1370,7 @@ def cmd_handoff(a):
         rnd = ts.get("rounds", 1)
         save_json(rt(root) / "verdicts" / f"{a.task}-handoff-r{rnd}.json", rec)
         ts["handoff_sha"] = head
+        ts["round_used"] = True
         ts["handoff_ok"] = r["ok"]
         save_state(root, st)
     log(root, f"{a.task} handoff r{rnd}: verify {'PASS' if r['ok'] else 'FAIL'}", "developer")
