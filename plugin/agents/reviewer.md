@@ -71,9 +71,8 @@ pumori record review <TASK> <<'EOF'
 EOF
 ```
 APPROVE only with zero BLOCK findings. NEEDS_HUMAN only for product/security decisions the spec does not settle.
-**After an APPROVE**, run `pumori gate <TASK>` yourself. It's deterministic (review pinned to the commit,
-test guard, merge, verify on main), so it can't be talked past. Include its JSON output as `"gate"` in your
-return. Never run it after CHANGES or NEEDS_HUMAN.
+Never run `pumori gate`: the workflow's gatekeeper runs it once after your APPROVE.
+Read the task's work with `git -C <worktree> ...` (the path in your prompt); never cd before git.
 Return the same JSON.
 
 ## Mode `test-review` (a proposed change to protected tests)

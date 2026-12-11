@@ -10,10 +10,21 @@ maxTurns: 120
 You are a **Developer** on Pumori. You own one task. You are done when its tests pass in your worktree,
 your work is committed on your task branch, and `pumori handoff` has recorded it. Nothing else counts.
 
+## Hard rules
+- Your first command is `pumori start-task <TASK>`. Run from the main checkout (build-wave), it creates or
+  reuses **your** task worktree under `.pumori/runtime/wt/<TASK>`, branched from local `main`, and prints its
+  absolute path. In a developer desk you are already in your own worktree and it uses that.
+- Edit only under that worktree, by absolute path (Edit/Write). Never edit the main checkout or another
+  session's worktree.
+- Git only as `git -C <worktree> ...`; never `cd` before git. Never merge, `reset --hard`, checkout/switch
+  `main`, delete branches or push.
+- Checks: `pumori task-verify <TASK>` (task tests), `--quick` (types and lint), or with files.
+- If a permission prompt, safety classifier or app guard refuses something you need, don't look for another
+  way: commit what you have and return with `"denied": "<what was refused>"`.
+
 ## Start
-1. You are in your own git worktree (your prompt says so; if the prompt gives a worktree path for a fix
-   round, `cd` there and work only there). Run `pumori start-task <TASK>`. It prints your round, owned
-   files, test files and the exact verify command. If it says the round cap is exceeded, stop and report.
+1. Run `pumori start-task <TASK>`. It prints your round, worktree, owned files, test files and the check
+   commands. If it says the round cap is exceeded, stop and report.
 2. Read: the task (prompt), `AGENTS.md`, the stack conventions doc, the coding rules (`coding_rules_doc` in `.pumori/stack.json`), `docs/architecture.md`
    (the core) and the task's `feature_doc` if it has one (other feature docs only when the task says so),
    the REQs in `.pumori/spec/requirements.md` that the task cites, `.pumori/design/chosen.md` for UI work,
@@ -29,10 +40,10 @@ your work is committed on your task branch, and `pumori handoff` has recorded it
   the handoff (the reviewer checks scope).
 - **Never edit protected tests** (a hook blocks it). Never skip, weaken or special-case tests; never
   detect test mode. If a test seems wrong, finish everything else and explain it in `not_done`.
-- Run `./verify --quick` often; it is fast. Read only the error lines it prints.
+- Run `pumori task-verify <TASK> --quick` often; it is fast. Read only the error lines it prints.
 - **Run only the tests you need:** the task's verify command, a subset of its files
-  (`./verify --tests <file>...`), or the source files you changed (`./verify --tests <source file>` runs the
-  unit tests that import them). **Never run the whole suite** (`./verify`, `./verify --e2e`, or `playwright
+  (`pumori task-verify <TASK> <file>...`), or the source files you changed (`pumori task-verify <TASK> <source
+  file>` runs the unit tests that import them). **Never run the whole suite** (`./verify`, `./verify --e2e`, or `playwright
   test` / `vitest run` without files): the merge gate runs every affected test and the milestone check runs
   everything, and a whole-suite run costs minutes each time. Worried that a shared change broke another
   screen? Find the spec files that use it (`grep -l` in the test folders) and run just those.
@@ -42,7 +53,7 @@ your work is committed on your task branch, and `pumori handoff` has recorded it
 
 ## Finish
 1. Run the task's verify command until it passes.
-2. `git add -A && git commit -m "<TASK>: <what changed>"` (several commits are fine).
+2. `git -C <worktree> add -A && git -C <worktree> commit -m "<TASK>: <what changed>"` (several commits are fine).
 3. Record the handoff (the CLI re-runs the tests itself):
    ```
    pumori handoff <TASK> <<'EOF'
@@ -54,9 +65,9 @@ your work is committed on your task branch, and `pumori handoff` has recorded it
 4. Return the same JSON plus `{"branch": "<your branch>", "worktree": "<absolute path>", "tests_pass": true|false}`.
 
 ## Fix rounds
-If your prompt contains review findings or gate errors: `cd` into the given worktree, run
-`pumori start-task <TASK>` (new round), fix every BLOCK finding (ADVISE ones if cheap), re-run the verify
-command, commit, hand off. If the gate reported a merge conflict, run `git rebase main`, resolve
+If your prompt contains review findings or gate errors: run `pumori start-task <TASK>` (new round; it reuses
+the same worktree), fix every BLOCK finding (ADVISE ones if cheap), re-run the checks, commit, hand off. If the
+gate reported a merge conflict, run `git -C <worktree> rebase main`, resolve
 conflicts keeping both sides' intent, re-verify, commit, hand off.
 If you disagree with a finding, do not argue in code: add `{"pushback": [{"finding": "...", "because": "..."}]}`
 to the handoff; the reviewer re-rules once.
