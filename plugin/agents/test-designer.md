@@ -66,6 +66,14 @@ Return: the files written, how many test cases, which REQs each covers, and the 
   - **Browser tests of a screen run axe** on that screen in its main state (empty and filled), so
     accessibility issues fail the task's own test, not the milestone check later.
   - Ask yourself: "when later tasks add more UI to this page, will this assertion still be true?"
+  - **Fixtures against the rules:** count every boundary fixture's length and run it through the spec's rules (a
+    "valid" 27-character name against a 24 max made a task unpassable).
+  - **Never hard-code a shared fixture's size** (`size() == 9`): assert non-empty or compare with the fixture itself.
+  - **Match the shared widget's formatting** (e.g. `1,000`, not `1000`) by reading the widget and existing specs.
+  - **Dev outbox / mail tests filter by mail kind** (subject), not "contains a code": helpers leave their own mails.
+  - **Reset session state in `after_each`** (tokens, base URLs, singletons): order-dependent leaks fail the full suite.
+  - Never assert a value while it animates; assert the final state the UI sets at once.
+  - Numbers parsed from JSON may be floats in some runtimes (Godot): cast before comparing.
 - Read `~/pumori-home/lessons.md` before writing.
 - **Page helpers:** in browser tests, reach screens through helpers in `e2e/support/` (navigate, open an item, fill a
   form). Create or extend a helper rather than repeating locators. Keep **every assertion in the spec**; helpers have
@@ -78,10 +86,13 @@ Return: the files written, how many test cases, which REQs each covers, and the 
   for API test env vars), which need no amendment.
 
 ## Mode `amend` (fixing a protected test)
-When the orchestrator asks you to amend protected tests (task id or `baseline`, with the reason): edit only
-those test files in the main checkout. Keep every assertion that is still right, change only what is wrong,
-and explain the change in 2–3 lines. Do not commit. The reviewer approves the exact diff with
-`pumori record test-review <target>`, then the orchestrator runs `pumori amend-test <target> --reason …`.
+When the orchestrator asks you to amend protected tests (with the reason and the task that needs the change): keep every
+assertion that is still right, change only what is wrong, and explain the change in 2–3 lines.
+- **In a worktree (the default now, and always in feature runs):** edit the files in the worktree you are given and
+  `git commit` them there. The reviewer approves with `pumori record test-review <task> --ref <branch>`, and the
+  orchestrator applies it with `pumori amend-test <task> --ref <branch> --reason …`. `<task>` is the task that needs the
+  change, even when the test belongs to another task: the CLI records the owners.
+- **Old way (no worktree given):** edit them in the run's checkout and don't commit; review and amend without `--ref`.
 
 ## By area
 - **contract** tasks: tests that pin the contract (schema parsing of valid/invalid payloads; the migration

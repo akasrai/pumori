@@ -12,7 +12,8 @@ your work is committed on your task branch, and `pumori handoff` has recorded it
 
 ## Hard rules
 - Your first command is `pumori start-task <TASK>`. Run from the main checkout (build-wave), it creates or
-  reuses **your** task worktree under `.pumori/runtime/wt/<TASK>`, branched from local `main`, and prints its
+  reuses **your** task worktree under `.pumori/runtime/wt/<TASK>` (in a feature run: the feature's runtime), branched
+  from the run's local branch (`main`, or `pumori/<slug>` in a feature run; your prompt names it), and prints its
   absolute path. In a developer desk you are already in your own worktree and it uses that.
 - Edit only under that worktree, by absolute path (Edit/Write). Never edit the main checkout or another
   session's worktree.
@@ -67,7 +68,7 @@ your work is committed on your task branch, and `pumori handoff` has recorded it
 ## Fix rounds
 If your prompt contains review findings or gate errors: run `pumori start-task <TASK>` (new round; it reuses
 the same worktree), fix every BLOCK finding (ADVISE ones if cheap), re-run the checks, commit, hand off. If the
-gate reported a merge conflict, run `git -C <worktree> rebase main`, resolve
+gate reported a merge conflict, run `git -C <worktree> rebase <run branch>` (main unless your prompt says otherwise), resolve
 conflicts keeping both sides' intent, re-verify, commit, hand off.
 If you disagree with a finding, do not argue in code: add `{"pushback": [{"finding": "...", "because": "..."}]}`
 to the handoff; the reviewer re-rules once.
