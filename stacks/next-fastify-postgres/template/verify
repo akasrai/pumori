@@ -152,12 +152,29 @@ do_typecheck() {
 
 do_lint() { NO_COLOR=1 "$BIN/eslint" --cache --cache-location node_modules/.cache/eslint/ --max-warnings 0 .; }
 
+# PUMORI_SKIP_TESTS (set by the pumori CLI): committed tests of tasks not built yet, red on purpose. Whole-suite and
+# `related` runs leave them out (explicitly named test files still run): otherwise a shared source file pulls another
+# unmerged task's red tests into this task's gate and parallel tasks fail each other (market-street, 0.8.x).
+skip_args() {
+  local f named
+  [ -n "${PUMORI_SKIP_TESTS:-}" ] || return 0
+  while IFS= read -r f; do
+    f="${f#./}"; f="${f#"$ROOT"/}"
+    [ -n "$f" ] || continue
+    named=0
+    for n in ${VITEST_FILES[@]+"${VITEST_FILES[@]}"}; do [ "${n#./}" = "$f" ] && named=1; done
+    [ "$named" -eq 1 ] || printf -- '--exclude\n%s\n' "$f"
+  done <<<"$PUMORI_SKIP_TESTS"
+}
+
 do_unit() {
+  local skip=() a
+  while IFS= read -r a; do [ -n "$a" ] && skip+=("$a"); done < <(skip_args)
   if [ "$MODE" != tests ] || [ ${#VITEST_FILES[@]} -gt 0 ]; then
-    NO_COLOR=1 FORCE_COLOR=0 "$BIN/vitest" run --reporter=default ${VITEST_FILES[@]+"${VITEST_FILES[@]}"} || return 1
+    NO_COLOR=1 FORCE_COLOR=0 "$BIN/vitest" run --reporter=default ${skip[@]+"${skip[@]}"} ${VITEST_FILES[@]+"${VITEST_FILES[@]}"} || return 1
   fi
   if [ ${#RELATED_FILES[@]} -gt 0 ]; then
-    NO_COLOR=1 FORCE_COLOR=0 "$BIN/vitest" related --run --passWithNoTests --reporter=default "${RELATED_FILES[@]}"
+    NO_COLOR=1 FORCE_COLOR=0 "$BIN/vitest" related --run --passWithNoTests --reporter=default ${skip[@]+"${skip[@]}"} "${RELATED_FILES[@]}"
   fi
 }
 

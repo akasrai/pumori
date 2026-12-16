@@ -45,6 +45,18 @@ tokens, and is the ONLY thing allowed to mark work as passing.
   pumori bench-setup <P1|P2|P3> <label>      # benchmark project with fixed journeys + autopilot
   pumori bench-score [--label L]
   pumori hook <pretool|subagent-stop>         # Claude Code hook entry points (stdin JSON)
+  pumori summary                              # write HANDOFF.md from recorded state now (no checks, no commit)
+  pumori needs-human [add "<what>" --why W]   # steps only the human can do; listed in HANDOFF.md
+  pumori record test-review <task> --ref B    # review protected-test changes committed on branch/commit B
+  pumori amend-test <task> --ref B --reason R # apply those reviewed changes (CLI checks them out of B and commits)
+  pumori task-worktree <task>                 # create/return the task's worktree on the run's branch
+
+Feature mode (one feature in a shared, existing repo; never touches the base branch or anyone's checkout):
+  pumori feature start <name> --brief FILE [--base B] [--deliver branch|merge|pr] [--autopilot] [--lane S|M|L]
+  pumori feature list | status | hotspots [--days N]
+  pumori feature sync                         # merge the base's new commits in (clean → lands; else a SYNC task)
+  pumori feature finish [--deliver X] [--release]   # final sync, full verify, HANDOFF, delivery
+  pumori feature remove <name> [--force] [--delete-branch]
 """
 import argparse, collections, datetime as dt, fcntl, fnmatch, glob, hashlib, html, json, os, pathlib, re
 import shutil, signal, socket, subprocess, sys, time
@@ -119,13 +131,13 @@ def review_model(task, area):
 
 
 def max_parallel(root):
-    explicit = load_json(root / ".pumori" / "run.json", {}).get("limits", {}).get("max_parallel")
+    explicit = load_json(pdir(root) / "run.json", {}).get("limits", {}).get("max_parallel")
     return int(explicit or lane_of(root)[1].get("max_parallel", DEFAULTS["max_parallel"]))
 
 
 def lane_of(root):
-    cfg = load_json(root / ".pumori" / "run.json", {})
-    lane = cfg.get("lane") or size_prd((root / ".pumori" / "prd.md").read_text() if (root / ".pumori" / "prd.md").exists() else "")
+    cfg = load_json(pdir(root) / "run.json", {})
+    lane = cfg.get("lane") or size_prd((pdir(root) / "prd.md").read_text() if (pdir(root) / "prd.md").exists() else "")
     return lane, {**LANES[lane], **cfg.get("lane_overrides", {})}
 ROLE_PREFIX = "pumori:"
 
@@ -186,16 +198,91 @@ def find_stack(name):
     die(f"stack '{name}' not found in {[str(d) for d in stacks_dirs()]}")
 
 
-def repo_root(start=None):
-    """Main checkout root, even when called from a git worktree."""
-    start = start or os.getcwd()
+def git_common(start):
     p = git(["rev-parse", "--path-format=absolute", "--git-common-dir"], start)
-    if p.returncode != 0:
+    return pathlib.Path(p.stdout.strip()) if p.returncode == 0 else None
+
+
+# ---------- feature runs (feature mode) ----------
+# A feature run builds ONE feature inside an existing, shared repository, next to other people's work. It never
+# touches the human's checkout or the base branch: everything happens on its own branch `pumori/<slug>`, checked
+# out in its own worktree (the feature "home"), with its state in `.pumori/features/<slug>/` (unique per feature, so
+# two runs and the repo's own `.pumori/` never collide). The registry lives in the git common dir, which every
+# worktree of the repo shares and which is never committed.
+FEATURE_PREFIX = "pumori/"
+_FEATURES = {}
+
+
+def registry_path(common):
+    return pathlib.Path(common) / "pumori" / "features.json"
+
+
+def registry(common):
+    return load_json(registry_path(common), {}) if common else {}
+
+
+def save_registry(common, reg):
+    save_json(registry_path(common), reg)
+
+
+def feature_of(root):
+    """The feature run whose home checkout is `root`, or None (a whole-project run)."""
+    key = str(root)
+    if key not in _FEATURES:
+        common = git_common(root) if pathlib.Path(root).exists() else None
+        _FEATURES[key] = next((dict(f, slug=s) for s, f in registry(common).items()
+                               if f.get("home") == key and f.get("status") != "removed"), None)
+    return _FEATURES[key]
+
+
+def pdir(root):
+    f = feature_of(root)
+    return pathlib.Path(root) / ".pumori" / "features" / f["slug"] if f else pathlib.Path(root) / ".pumori"
+
+
+def home_branch(root):
+    f = feature_of(root)
+    return f["branch"] if f else "main"
+
+
+def base_refs(root):
+    """What a feature keeps up with: the local base branch and, when it exists, its remote-tracking twin
+    (teammates push there). Merging an ancestor is a no-op, so both are merged."""
+    f = feature_of(root)
+    if not f:
+        return []
+    refs = []
+    for r in (f["base"], f"origin/{f['base']}"):
+        if git(["rev-parse", "--verify", "--quiet", r + "^{commit}"], root).returncode == 0:
+            refs.append(r)
+    return refs
+
+
+def repo_root(start=None):
+    """The checkout a run lives in. Whole-project runs: the main checkout, even when called from a git worktree.
+    Feature runs: the feature's home worktree, found from the PUMORI_FEATURE env var, the home itself, a task branch
+    `pumori/<slug>--<task>`, or a worktree nested under the home (task and verify worktrees)."""
+    start = start or os.getcwd()
+    common = git_common(start)
+    if not common:
         die("not inside a git repository")
-    common = pathlib.Path(p.stdout.strip())
-    root = common.parent if common.name == ".git" else pathlib.Path(git(["rev-parse", "--show-toplevel"], start).stdout.strip())
-    if not (root / ".pumori" / "run.json").exists():
-        die(f"{root} is not a Pumori project (no .pumori/run.json). Use `pumori new` or `pumori adopt`.")
+    here = checkout_root(start)
+    reg = {s: f for s, f in registry(common).items() if f.get("status") != "removed"}
+    if reg:
+        branch = git(["rev-parse", "--abbrev-ref", "HEAD"], here).stdout.strip()
+        want = os.environ.get("PUMORI_FEATURE")
+        for slug, f in reg.items():
+            home = f.get("home", "")
+            if (want == slug or str(here) == home or branch == f.get("branch")
+                    or branch.startswith(f.get("branch", "\0") + "--") or str(here).startswith(home + os.sep)):
+                if pathlib.Path(home).exists():
+                    return pathlib.Path(home)
+    root = common.parent if common.name == ".git" else here
+    if not (pdir(root) / "run.json").exists():
+        live = {s: f for s, f in reg.items() if f.get("status") == "running"}
+        hint = (" Active feature runs: " + ", ".join(f"{s} (cd {f['home']})" for s, f in live.items())) if live else ""
+        die(f"{root} is not a Pumori project (no .pumori/run.json). Use `pumori new`, `pumori adopt` or "
+            f"`pumori feature start`.{hint}")
     return root
 
 
@@ -204,7 +291,7 @@ def checkout_root(start=None):
 
 
 def rt(root):
-    d = root / ".pumori" / "runtime"
+    d = pdir(root) / "runtime"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -249,12 +336,12 @@ class Locked:
 
 
 def run_cfg(root):
-    cfg = load_json(root / ".pumori" / "run.json", {})
+    cfg = load_json(pdir(root) / "run.json", {})
     return {**DEFAULTS, **cfg.get("limits", {}), **cfg}
 
 
 def stack_cfg(root):
-    s = load_json(root / ".pumori" / "stack.json")
+    s = load_json(pdir(root) / "stack.json")
     if not s:
         die("missing .pumori/stack.json")
     return s
@@ -270,7 +357,7 @@ def save_state(root, st):
 
 
 def tasks_doc(root):
-    return load_json(root / ".pumori" / "tasks.json", {"milestones": []})
+    return load_json(pdir(root) / "tasks.json", {"milestones": []})
 
 
 def all_tasks(root):
@@ -502,10 +589,10 @@ def cmd_brand(a):
     if not a.name:
         die("usage: pumori brand apply <name|path>")
     root = repo_root()
-    run_cfg = load_json(root / ".pumori" / "run.json", {})
+    run_cfg = load_json(pdir(root) / "run.json", {})
     res = apply_brand(root, find_stack(run_cfg.get("stack", DEFAULTS["default_stack"])), a.name)
     run_cfg["brand"] = res["brand"]
-    save_json(root / ".pumori" / "run.json", run_cfg)
+    save_json(pdir(root) / "run.json", run_cfg)
     log(root, f"brand applied: {res['brand']} ({', '.join(res['applied'])})")
     print(json.dumps({"ok": True, **res}, indent=2))
 
@@ -513,11 +600,11 @@ def cmd_brand(a):
 def cmd_adopt(a):
     root = checkout_root()
     name = re.sub(r"[^a-z0-9-]", "-", root.name.lower())
-    (root / ".pumori").mkdir(exist_ok=True)
+    (pdir(root)).mkdir(exist_ok=True)
     if a.stack_file:
-        shutil.copy(a.stack_file, root / ".pumori" / "stack.json")
-    if not (root / ".pumori" / "run.json").exists():
-        save_json(root / ".pumori" / "run.json", {"project": name, "stack": "adopted", "created_at": now(),
+        shutil.copy(a.stack_file, pdir(root) / "stack.json")
+    if not (pdir(root) / "run.json").exists():
+        save_json(pdir(root) / "run.json", {"project": name, "stack": "adopted", "created_at": now(),
                                                     "kind": "existing", "limits": {}})
     gi = root / ".gitignore"
     text = gi.read_text() if gi.exists() else ""
@@ -528,7 +615,7 @@ def cmd_adopt(a):
     st.setdefault("started_at", now())
     save_state(root, st)
     print(json.dumps({"ok": True, "project": name, "dir": str(root),
-                      "needs_stack_json": not (root / ".pumori" / "stack.json").exists()}))
+                      "needs_stack_json": not (pdir(root) / "stack.json").exists()}))
 
 
 # ---------- plan validation (readiness gate) ----------
@@ -538,7 +625,7 @@ REMOVED_RE = re.compile(r"~~|\(removed|removed\)|\[removed|withdrawn|deleted in 
 
 def active_reqs(root):
     """REQ ids defined in requirements.md, ignoring ones marked removed/struck through."""
-    path = root / ".pumori" / "spec" / "requirements.md"
+    path = pdir(root) / "spec" / "requirements.md"
     if not path.exists():
         return set()
     out = set()
@@ -675,14 +762,21 @@ def cmd_validate_plan(a):
                 problems.append(f"{tid}: amends_tests lists {f}, which is not a protected test (list only existing protected tests)")
         if t.get("amends_tests") and not t.get("amend_reason"):
             problems.append(f"{tid}: amends_tests needs an amend_reason (what changed in the product that the tests must follow)")
+    feat = feature_of(root)
+    overlaps = []
+    if feat:
+        # other people are changing these files right now: plan small, additive edits there (or a late task)
+        overlaps = plan_overlaps(root, {tid: t for tid, t in tasks.items() if tid not in done_ids})
+        concerns += overlaps[:30]
     verdict = "FAIL" if problems else ("CONCERNS" if concerns else "PASS")
-    res = {"verdict": verdict, "lane": lane, "problems": problems, "concerns": concerns,
+    res = {"verdict": verdict, "lane": lane, **({"overlaps": len(overlaps)} if feat else {}), "problems": problems, "concerns": concerns,
            "milestones": len(ms), "tasks": len(tasks), "requirements": len(reqs), "shape": shape}
     if verdict != "FAIL":
         root_state = state(root)
         for tid in tasks:
             root_state["tasks"].setdefault(tid, {"status": "todo", "rounds": 0, "history": []})
         save_state(root, root_state)
+        record_claims(root)  # other feature runs' Architects see which files this one plans to change
     out(res, a.json)
     sys.exit(1 if verdict == "FAIL" else 0)
 
@@ -731,10 +825,20 @@ def cmd_next(a):
         with Locked(root):  # never commit while a gate is merging
             dirty = autocommit_notes(root)
     if dirty:
-        return out({"action": "blocked", "why": "main has uncommitted changes to tracked files; commit or discard them "
-                    "(gates refuse to merge onto a dirty main)", "files": dirty[:20]}, a.json)
+        return out({"action": "blocked", "why": f"{root} has uncommitted changes to tracked files; commit or discard them "
+                    "(gates refuse to merge onto a dirty checkout)", "files": dirty[:20]}, a.json)
+    feat = feature_of(root)
+    sync = None
+    if feat and stage in ("plan", "build", "release"):
+        # stay close to teammates: small, frequent syncs instead of one big conflict at the end
+        sync = feature_sync(root)
+        if sync.get("skipped") or sync.get("up_to_date"):
+            sync = None
     if stage != "build":
-        return out({"action": stage}, a.json)
+        res = {"action": stage}
+        if feat and stage == "release":
+            res["hint"] = "feature mode: run `pumori feature finish` (sync, full verify, handoff, delivery)"
+        return out({**res, **({"sync": sync} if sync else {})}, a.json)
     tasks = all_tasks(root)
     done_ms = {mid for mid, v in st["milestones"].items() if v.get("status") == "done"}
     stragglers = [t for tid, t in tasks.items() if t["milestone"] in done_ms
@@ -750,10 +854,12 @@ def cmd_next(a):
             t["review_model"] = review_model(t, t["area"])
             t["needs_tests"] = not ts.get("tests_committed")
             t["tests_prewritten"] = False
+            if feat:
+                t["worktree_mode"] = "cli"
             wave.append(t)
         return out({"action": "build", "milestone": stragglers[0]["milestone"], "wave": wave, "prewrite": [],
-                    "deferred": [], "round_cap": int(cfg["max_rounds"]), "base_branch": "main",
-                    "note": "reopened task(s) from a closed milestone"}, a.json)
+                    "deferred": [], "round_cap": int(cfg["max_rounds"]), "base_branch": home_branch(root),
+                    "home": str(root), "note": "reopened task(s) from a closed milestone"}, a.json)
     # one QA and one build at a time, overlapping: while QA runs, later milestones build; while a build
     # runs (`--building`), another milestone may be checked and QA'd (P3 v03: M3 waited ~70 min for M2's fixes)
     qa_busy = next((m["id"] for m in tasks_doc(root).get("milestones", [])
@@ -775,7 +881,7 @@ def cmd_next(a):
         # contracts and stubs those dependencies created
         untested = [t["id"] for t in mtasks if not st["tasks"].get(t["id"], {}).get("tests_committed")
                     and st["tasks"].get(t["id"], {}).get("status") not in ("passed", "dropped") and deps_done(t)]
-        pipeline = load_json(root / ".pumori" / "run.json", {}).get("pipeline_tests", True)
+        pipeline = load_json(pdir(root) / "run.json", {}).get("pipeline_tests", True)
         if untested and not pipeline:
             return out({"action": "tests", "milestone": m["id"], "tasks": [tasks[i] for i in untested]}, a.json)
         open_ = [t for t in mtasks if st["tasks"].get(t["id"], {}).get("status") not in ("passed", "dropped")]
@@ -803,12 +909,14 @@ def cmd_next(a):
                 t["needs_tests"] = not ts.get("tests_committed")
                 t["tests_prewritten"] = t["needs_tests"] and bool(t.get("test_files")) and all(
                     (root / f).exists() or (prewrite_dir(root, t["id"]) / f).exists() for f in t["test_files"])
+                if feat:
+                    t["worktree_mode"] = "cli"
                 wave.append(t)
             # tests for the next wave are written while this wave builds (e.g. while the contract builds)
             building = {t["id"] for t in wave}
             prewrite = []
             # opt-in only: on P3 v01, 11 of 14 tests written ahead failed the red check (0 of 8 written in place)
-            prewrite_on = load_json(root / ".pumori" / "run.json", {}).get("prewrite_tests", False)
+            prewrite_on = load_json(pdir(root) / "run.json", {}).get("prewrite_tests", False)
             for t in (mtasks if prewrite_on else []):
                 ts = st["tasks"].get(t["id"], {})
                 undone = [d for d in t.get("deps", []) if d in tasks and d not in passed]
@@ -827,7 +935,9 @@ def cmd_next(a):
                             "(dependency cycle or a dependency outside the plan)", "tasks": [t["id"] for t in open_]}, a.json)
             return out({"action": "build", "milestone": m["id"], "wave": wave, "prewrite": prewrite,
                         "deferred": [t["id"] for t in first[cap:]],
-                        "round_cap": int(cfg["max_rounds"]), "base_branch": "main", "max_parallel": cap, "rolling": True,
+                        "round_cap": int(cfg["max_rounds"]), "base_branch": home_branch(root), "home": str(root),
+                        **({"feature": feat["slug"]} if feat else {}), **({"sync": sync} if sync else {}),
+                        "max_parallel": cap, "rolling": True,
                         **({"note": f"overlaps QA of {qa_busy}: run it alongside, do not wait"} if qa_busy else {})}, a.json)
         head = git(["rev-parse", "HEAD"], root).stdout.strip()
         # once QA has checked a milestone, later merges (the next milestone overlapping) don't force a re-check
@@ -853,7 +963,8 @@ def cmd_next(a):
         return out({"action": "wait", "milestone": qa_busy or build_busy,
                     "why": f"{running} {'are' if qa_busy and build_busy else 'is'} running and nothing else can start yet; "
                            "continue when it reports"}, a.json)
-    return out({"action": "release"}, a.json)
+    return out({"action": "release", **({"hint": "feature mode: run `pumori feature finish` (sync, full verify, "
+                                                "handoff, delivery)"} if feat else {})}, a.json)
 
 
 QA_RUNNING_MAX_S = 90 * 60
@@ -913,6 +1024,8 @@ def wave_item(root, st, t):
     t["review_model"] = review_model(t, t["area"])
     t["needs_tests"] = not ts.get("tests_committed")
     t["tests_prewritten"] = False
+    if feature_of(root):
+        t["worktree_mode"] = "cli"
     return t
 
 
@@ -1001,6 +1114,18 @@ ENV_FAILURE_SIGNS = [
 ]
 
 
+def record_load_flake(root, what, milestone, load, output):
+    with Locked(root):
+        st = state(root)
+        fid = f"FLAKY-{len(st.get('flaky', [])) + 1}"
+        st.setdefault("flaky", []).append({"id": fid, "task": what, "milestone": milestone, "at": now(), "fixed": False,
+                                           "load": load, "cpus": os.cpu_count(), "kind": "passes-alone",
+                                           "blocking": False, "output": output[-2500:]})
+        save_state(root, st)
+    log(root, f"{fid}: {what} failed in the {milestone} check (load {load}) and passed when re-run alone; not reopened",
+        "gate")
+
+
 def env_failure_sign(output):
     """The environment-failure line in a test run's output, or None if the failure looks like a real test failure."""
     for line in output.splitlines():
@@ -1037,6 +1162,13 @@ def milestone_check(a):
                 for f in t.get("test_files", [])]) if (root / f).exists() and f not in set(e2e_files(root, [f]))]
     if unit_all:
         full = run_stack(root, "verify_tests", vwt, sorted(set(unit_all)))
+        if not full["ok"] and not env_failure_sign(full["output"]):
+            load0 = load_now()[0]
+            wait_for_quiet()
+            again0 = run_stack(root, "verify_tests", vwt, sorted(set(unit_all)))
+            if again0["ok"]:
+                record_load_flake(root, "unit+api suite", a.milestone, load0, full["output"])
+                full = again0
         results.append({"task": "unit+api suite", "ok": full["ok"], "seconds": full["seconds"]})
         if not full["ok"]:
             results[-1]["output"] = full["output"][-2500:]
@@ -1059,6 +1191,15 @@ def milestone_check(a):
         if not files:
             continue
         r = run_stack(root, "verify_tests", vwt, files)
+        if not r["ok"] and not env_failure_sign(r["output"]):
+            # re-run this group alone once the machine is quiet: under load (other sessions, software WebGL) timing
+            # tests time out. Only a failure that repeats when quiet reopens the task.
+            load1 = load_now()[0]
+            wait_for_quiet()
+            again1 = run_stack(root, "verify_tests", vwt, files)
+            if again1["ok"]:
+                record_load_flake(root, tid, a.milestone, load1, r["output"])
+                r = again1
         results.append({"task": tid, "ok": r["ok"], "seconds": r["seconds"]})
         if r["ok"]:
             continue
@@ -1137,8 +1278,9 @@ def autocommit_notes(root):
 def cmd_commit_docs(a):
     root = repo_root()
     with Locked(root):
-        extra = [stack_cfg(root).get("mockups_dir")] if (root / ".pumori" / "stack.json").exists() else []
-        paths = [p for p in DOC_PATHS + [x for x in extra if x] if (root / p).exists()]
+        extra = [stack_cfg(root).get("mockups_dir")] if (pdir(root) / "stack.json").exists() else []
+        docs = DOC_PATHS if not feature_of(root) else [str(pdir(root).relative_to(root))] + DOC_PATHS[1:]
+        paths = [p for p in docs + [x for x in extra if x] if (root / p).exists()]
         git(["add", "--", *paths], root, check=True)
         if git(["diff", "--cached", "--quiet"], root).returncode == 0:
             print(json.dumps({"ok": True, "committed": False}))
@@ -1363,14 +1505,13 @@ def cmd_record(a):
                 if act == "revert":
                     ts.pop("worktree", None)  # replan/simplify keep the branch so finished work can be reused
         elif kind == "test-review":
-            files = amend_files(root, ident)
-            diff = git(["diff", "HEAD", "--", *files], root).stdout
-            if not diff.strip():
-                die("no uncommitted change to protected tests to review")
+            files, diff, ref_sha = amend_diff(root, ident, getattr(a, "ref", None))
             v = str(data.get("verdict", "")).upper()
             if v not in ("APPROVE", "REJECT"):
                 die("test-review verdict must be APPROVE or REJECT")
             st.setdefault("test_reviews", {})[ident] = {"verdict": v, "diff_sha": hashlib.sha1(diff.encode()).hexdigest(),
+                                                       "ref": ref_sha, "files": files,
+                                                       "owners": test_owners(root, files),
                                                        "reason": data.get("reason", "")[:500], "at": now()}
         else:
             die("kind must be review|qa|judge|conductor|test-review")
@@ -1407,7 +1548,17 @@ def test_guard(root, base, head, task):
     problems = []
     amends = set(task.get("amends_tests", []))
     amended = []
+    upstream = base_refs(root)
+
+    def from_upstream(path):
+        # feature mode: a file whose content on this branch equals the base branch's came from teammates (a sync
+        # merge), not from this task. Their test changes are theirs to make.
+        here_ = git(["show", f"{head}:{path}"], root)
+        return any(git(["show", f"{u}:{path}"], root).stdout == here_.stdout
+                   and git(["show", f"{u}:{path}"], root).returncode == here_.returncode for u in upstream)
     for status, old, new in changed_files(root, base, head):
+        if upstream and from_upstream(new):
+            continue
         if (old in protected or new in protected) and (old in amends or new in amends) and status != "D":
             amended.append(new)  # planned test update for this change; the reviewer must confirm it (tests_ok)
             continue
@@ -1453,9 +1604,40 @@ def clean_checkout(root, sha):
             return None
     if git(["checkout", "-q", "--force", "--detach", sha], wt).returncode != 0:
         return None
+    git(["merge", "--abort"], wt)  # a merge an interrupted gate left half done
     git(["reset", "-q", "--hard", sha], wt)
     git(["clean", "-fdq"], wt)  # untracked files go; ignored ones (node_modules, caches) stay
+    copy_env(root, wt)
     return wt
+
+
+def copy_env(root, dest):
+    """Feature runs have their own .env (own ports and DB, so the human's dev server and other features keep
+    theirs). Checkouts under the home get a copy; the stack's scripts read a checkout's own .env first."""
+    src = pathlib.Path(root) / ".env"
+    if feature_of(root) and src.exists() and not (pathlib.Path(dest) / ".env").exists():
+        shutil.copy2(src, pathlib.Path(dest) / ".env")
+
+
+def load_now():
+    """(1-minute load average, CPU count). Recorded with every failing check: the first game project's checks failed
+    at load 30-58 (other sessions, software WebGL), and 15 of 17 reopened tasks were load, not bugs."""
+    try:
+        return round(os.getloadavg()[0], 1), os.cpu_count() or 1
+    except OSError:
+        return 0.0, os.cpu_count() or 1
+
+
+def overloaded():
+    load, cpus = load_now()
+    return load > cpus * 1.0
+
+
+def wait_for_quiet(max_s=180):
+    """Before re-running a failed check alone, give the machine up to `max_s` to calm down."""
+    t0 = time.time()
+    while overloaded() and time.time() - t0 < max_s:
+        time.sleep(10)
 
 
 CIRCUIT_WINDOW_S = 15 * 60
@@ -1488,15 +1670,25 @@ def cmd_gate(a):
             # an environment problem, not the developer's: build-wave stops instead of burning fix rounds
             fail("main-clean", "main checkout has uncommitted changes to product files (not this task's fault): "
                  + ", ".join(dirty[:10]), {"environment": True, "files": dirty[:20]})
-        if git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip() != "main":
-            fail("main-branch", "main checkout is not on branch main")
+        target = home_branch(root)
+        if git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip() != target:
+            fail("main-branch", f"the run's checkout {root} is not on its branch {target}", {"environment": True})
         head = git(["rev-parse", branch], root).stdout.strip()
         if not head:
             fail("branch", f"branch {branch} not found")
+        # a branch cut from a merge that was later undone carries another task's code (market-street T40/T82/T84)
+        mine = {a.task}
+        foreign = sorted({m_.group(1) for s_ in git(["log", "--format=%s", f"HEAD..{head}"], root).stdout.splitlines()
+                          for m_ in [re.match(r"^merge (\S+?):", s_)] if m_ and m_.group(1) in tasks
+                          and m_.group(1) not in mine})
+        if foreign:
+            fail("stale-branch", f"branch {branch} contains merges of other tasks that are not on {target}: "
+                 f"{', '.join(foreign)}. Start again from a fresh branch of {target} (pumori resolve {a.task} retry).",
+                 {"foreign_tasks": foreign})
         rv = ts.get("review") or {}
         if rv.get("verdict") != "APPROVE" or rv.get("sha") != head:
             fail("review", "no APPROVE verdict for the current branch head (re-review after every change)")
-        problems, scope = test_guard(root, "main", head, t)
+        problems, scope = test_guard(root, "HEAD", head, t)
         if problems:
             fail("test-guard", "; ".join(problems))
         if t.get("_amended") and not rv.get("tests_ok"):
@@ -1517,15 +1709,23 @@ def cmd_gate(a):
                 fail("circuit-open", f"{len(brk.get('tasks', []))} different tasks failed after merging within "
                      f"{CIRCUIT_WINDOW_S // 60} min ({', '.join(brk.get('tasks', []))}); merges pause for diagnosis",
                      {"environment": True, "output": brk.get("output", "")[-2000:]})
+        # Merge and verify in the clean verify worktree, never in the run's checkout. The run's branch only moves
+        # (fast-forward) after verify passes, so a failing gate has nothing to undo: no `reset --hard` that could
+        # wipe another merge or someone's files (market-street: T40, T82, T84 vanished from main that way).
+        vwt = clean_checkout(root, before)
+        if not vwt:
+            fail("verify-worktree", "could not prepare the clean verify worktree", {"environment": True})
         m = git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "merge", "--no-ff",
-                 "-m", f"merge {a.task}: {t['title']}", branch], root)
+                 "-m", f"merge {a.task}: {t['title']}", head], vwt)
         if m.returncode != 0:
-            git(["merge", "--abort"], root)
-            fail("merge", "merge conflict with main; rebase the task branch on main and resolve",
-                 {"output": (m.stdout + m.stderr)[-1500:]})
+            conflicted = git(["diff", "--name-only", "--diff-filter=U"], vwt).stdout.split()
+            git(["merge", "--abort"], vwt)
+            fail("merge", f"merge conflict with {target} in {', '.join(conflicted[:8]) or 'some files'}; update the task "
+                 f"branch from {target} (git rebase {target}), resolve, re-verify, commit and hand off again",
+                 {"output": (m.stdout + m.stderr)[-1500:], "conflicts": conflicted})
         passed = [tid for tid, s in st["tasks"].items() if s.get("status") == "passed"]
         files = sorted(set(protected_tests(root)) | set(t["test_files"]))
-        files = [f for f in files if (root / f).exists() and
+        files = [f for f in files if (vwt / f).exists() and
                  (f in t["test_files"] or any(f in tasks.get(p, {}).get("test_files", []) for p in passed)
                   or f in baseline_tests(root))]
         run_files = runnable(root, files)
@@ -1556,22 +1756,28 @@ def cmd_gate(a):
             # milestone check; skipping it saves ~60-90 s of server start per merge)
             has_dependents = any(a.task in pt.get("deps", []) for pt in tasks.values())
             run_files = [f for f in run_files if f not in e2e or (peers_done and has_dependents and f in mine)]
-        merged = git(["rev-parse", "HEAD"], root).stdout.strip()
-        vwt = clean_checkout(root, merged) or root
+        merged = git(["rev-parse", "HEAD"], vwt).stdout.strip()
         run_args = run_files + [f for f in sources if f not in run_files]
         r = run_stack(root, "verify_tests", vwt, run_args) if run_args else run_stack(root, "verify_quick", vwt)
         if not r["ok"]:
             # retry once: a pass on retry means a flaky test, not this task's fault. Merge, but quarantine it as a
             # must-fix record that blocks closing the milestone (intermittent failures are sometimes real races).
+            load, cpus = load_now()
+            busy = load > cpus
+            if busy:
+                wait_for_quiet()
             again_r = run_stack(root, "verify_tests", vwt, run_args) if run_args else run_stack(root, "verify_quick", vwt)
             if again_r["ok"]:
                 fid = f"FLAKY-{len(st.get('flaky', [])) + 1}"
+                # failed under heavy machine load and passed once it was quiet: a load flake, recorded but not blocking
                 st.setdefault("flaky", []).append({"id": fid, "task": a.task, "at": now(), "fixed": False,
-                                                   "output": r["output"][-2500:]})
-                log(root, f"{fid}: a test failed then passed while gating {a.task}; merged, quarantined until a fix task lands", "gate")
+                                                   "load": load, "cpus": cpus, "kind": "under-load" if busy else "flaky",
+                                                   "blocking": not busy, "output": r["output"][-2500:]})
+                log(root, f"{fid}: a test failed (load {load}/{cpus} cpus) then passed while gating {a.task}; merged"
+                    + ("; recorded as a load flake" if busy else ", quarantined until a fix task lands"), "gate")
                 r = again_r
         if not r["ok"]:
-            git(["reset", "--hard", before], root)
+            r["load"] = load_now()[0]
             # Is main itself red? Re-run the tests that should already pass on main (earlier tasks' and the
             # baseline's; this task's own tests are red on main by design). P3-style loops: T7/T8 failed 10 merges
             # because main's login test had become flaky.
@@ -1591,11 +1797,19 @@ def cmd_gate(a):
                 st["circuit_open"] = {"t": time.time(), "at": now(), "tasks": failing, "output": r["output"][-3000:]}
                 log(root, f"circuit open: {len(failing)} tasks failed after merging within {CIRCUIT_WINDOW_S // 60} min "
                     f"({', '.join(failing)}); merges pause for diagnosis", "gate")
-            fail("verify-after-merge", "checks failed after merging into main (regression or integration bug)",
+            fail("verify-after-merge", f"checks failed after merging into {target} (regression or integration bug)",
                  {"output": r["output"][-3000:]})
+        # verify passed: move the run's branch to the verified merge. Fast-forward only; if the checkout moved under
+        # us (a human committed there), stop instead of rewriting anything.
+        if git(["rev-parse", "HEAD"], root).stdout.strip() != before:
+            fail("home-moved", f"{target} moved while this gate ran; gate again", {"environment": True})
+        ff = git(["merge", "--ff-only", "-q", merged], root)
+        if ff.returncode != 0:
+            fail("home-moved", f"could not fast-forward {target} to the verified merge: {(ff.stdout + ff.stderr)[-400:]}",
+                 {"environment": True})
         st.pop("circuit_open", None)  # a clean merge closes the breaker
         st["gate_fails"] = []
-        ts.update({"status": "passed", "passed_at": now(), "merged_sha": git(["rev-parse", "HEAD"], root).stdout.strip(),
+        ts.update({"status": "passed", "passed_at": now(), "merged_sha": merged,
                    "scope_warnings": scope[:20]})
         save_state(root, st)
     wt = ts.get("worktree") or ""
@@ -1609,8 +1823,22 @@ def cmd_gate(a):
 
 
 def cmd_add_tasks(a):
+    """Read-modify-write of tasks.json under the run lock, committed at once: several pumori processes (gates,
+    handoffs, add-tasks) rewrote tasks.json from stale copies in market-street, and the CR-3 plan lost 7 tasks."""
     root = repo_root()
     data = read_stdin_json()
+    with Locked(root):
+        _add_tasks(root, data)
+        paths = [str((pdir(root) / "tasks.json").relative_to(root))]
+        new = data.get("tasks", data if isinstance(data, list) else [])
+        paths += [t["feature_doc"] for t in new if t.get("feature_doc") and (root / t["feature_doc"]).exists()]
+        git(["add", "--", *paths], root)
+        if git(["diff", "--cached", "--quiet"], root).returncode != 0:
+            git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm",
+                 f"plan: add {', '.join(t.get('id', '?') for t in new)}", "--", *paths], root)
+
+
+def _add_tasks(root, data):
     new = data.get("tasks", data if isinstance(data, list) else [])
     mid = data.get("milestone") if isinstance(data, dict) else None
     doc = tasks_doc(root)
@@ -1656,7 +1884,7 @@ def cmd_add_tasks(a):
             die(f"{t['id']}: feature_doc {t['feature_doc']} does not exist (write it first)")
         t.setdefault("origin", "fix")  # triage tasks don't count against the lane's planned-task cap
         (moved_to or target)["tasks"].append(t)
-    save_json(root / ".pumori" / "tasks.json", doc)
+    save_json(pdir(root) / "tasks.json", doc)
     with Locked(root):
         st = state(root)
         for t in new:
@@ -1763,7 +1991,7 @@ def cmd_milestone_close(a):
         open_ = [tid for tid, t in tasks.items() if t["milestone"] == a.milestone
                  and st["tasks"].get(tid, {}).get("status") not in ("passed", "dropped")]
         pending = blocking_journeys(root)
-        flaky_open = [f["id"] for f in st.get("flaky", []) if not f.get("fixed")]
+        flaky_open = [f["id"] for f in st.get("flaky", []) if not f.get("fixed") and f.get("blocking", True)]
         if open_ or mst.get("qa") != "checked" or pending or flaky_open:
             print(json.dumps({"ok": False, "open_tasks": open_, "qa": mst.get("qa"), "unsatisfied_journeys": pending,
                               "flaky_open": flaky_open}))
@@ -1773,6 +2001,10 @@ def cmd_milestone_close(a):
         mst["closed_at"] = now()
         save_state(root, st)
     log(root, f"milestone {a.milestone} closed", "orchestrator")
+    try:  # keep HANDOFF.md current, so stopping early still leaves a handoff
+        handoff_path(root).write_text(handoff_text(root, [("Final checks", None, [])], None, dry=True))
+    except Exception as e:  # never fail a close over the summary
+        print(f"note: handoff summary not written: {e}", file=sys.stderr)
     sweep_dbs(root)
     print(json.dumps({"ok": True}))
 
@@ -1985,9 +2217,9 @@ def cmd_lane(a):
     if a.set:
         if a.set not in LANES:
             die("lane must be S, M or L")
-        cfg = load_json(root / ".pumori" / "run.json", {})
+        cfg = load_json(pdir(root) / "run.json", {})
         cfg["lane"] = a.set
-        save_json(root / ".pumori" / "run.json", cfg)
+        save_json(pdir(root) / "run.json", cfg)
         log(root, f"lane set to {a.set}", "orchestrator")
     lane, prof = lane_of(root)
     out({"lane": lane, **prof}, a.json)
@@ -1997,7 +2229,7 @@ def cmd_check_spec(a):
     root = repo_root()
     lane, prof = lane_of(root)
     reqs = active_reqs(root)
-    nfr = root / ".pumori" / "spec" / "nfr.md"
+    nfr = pdir(root) / "spec" / "nfr.md"
     res = {"lane": lane, "requirements": len(reqs), "budget": prof["max_reqs"],
            "verdict": "PASS" if len(reqs) <= prof["max_reqs"] else "FAIL",
            "hint": "" if len(reqs) <= prof["max_reqs"] else
@@ -2043,9 +2275,55 @@ def amend_files(root, ident):
     return t.get("test_files", [])
 
 
+def test_owners(root, files):
+    """Which task owns each protected test file ('baseline' for pre-existing tests)."""
+    owner = {f: tid for tid, t in all_tasks(root).items() for f in t.get("test_files", [])}
+    return {f: owner.get(f, "baseline") for f in files}
+
+
+def amend_diff(root, ident, ref):
+    """The protected-test change to review. Without `ref`: uncommitted edits in the run's checkout (the old way).
+    With `ref` (a task branch or commit, e.g. the worktree where the Test Designer or developer committed it): every
+    protected test or runner config that `ref` changes against the run's branch. `ident` is the task that NEEDS the
+    change, whoever owns the tests (market-street T90 needed a T35 test change; recording it under T90 or T35 was
+    refused, and committing in a worktree was refused too)."""
+    if not ref:
+        files = amend_files(root, ident)
+        diff = git(["diff", "HEAD", "--", *files], root).stdout
+        if not diff.strip():
+            die("no uncommitted change to protected tests to review (or pass --ref <branch|commit>)")
+        return files, diff, None
+    sha = git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], root).stdout.strip() or die(f"unknown ref {ref}")
+    guarded = set(protected_tests(root)) | set(runner_configs(root))
+    changed = [n for _, o, n in changed_files(root, "HEAD", sha) if n in guarded or o in guarded]
+    if not changed:
+        die(f"{ref} changes no protected test or runner config against {home_branch(root)}")
+    diff = git(["diff", f"HEAD...{sha}", "--", *changed], root).stdout
+    return sorted(changed), diff, sha
+
+
 def cmd_amend_test(a):
-    """The only way a protected test changes: Test Designer edits, Reviewer approves this exact diff, CLI commits."""
+    """The only way a protected test changes: Test Designer edits, Reviewer approves this exact diff, CLI commits.
+    With --ref the CLI takes the reviewed files from that branch/commit itself: nobody copies files into the run's
+    checkout by hand."""
     root = repo_root()
+    if getattr(a, "ref", None):
+        files, diff, sha = amend_diff(root, a.target, a.ref)
+        rv = state(root).get("test_reviews", {}).get(a.target) or {}
+        if rv.get("verdict") != "APPROVE" or rv.get("diff_sha") != hashlib.sha1(diff.encode()).hexdigest():
+            die(f"needs a reviewer APPROVE for exactly this diff: `pumori record test-review {a.target} --ref {a.ref}`")
+        with Locked(root):
+            for f in files:
+                if git(["cat-file", "-e", f"{sha}:{f}"], root).returncode == 0:
+                    git(["checkout", sha, "--", f], root, check=True)
+                else:
+                    git(["rm", "-q", "--", f], root, check=True)
+            git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm",
+                 f"test(amend for {a.target}): {a.reason}", "--", *files], root, check=True)
+        owners = test_owners(root, files)
+        log(root, f"protected tests amended for {a.target} from {a.ref[:40]}: {', '.join(f'{f} ({o})' for f, o in owners.items())[:200]}: {a.reason}", "test-designer")
+        print(json.dumps({"ok": True, "target": a.target, "files": files, "owners": owners}))
+        return
     files = amend_files(root, a.target)
     changed = [l.strip() for l in git(["diff", "--name-only", "HEAD"], root).stdout.splitlines() if l.strip()]
     changed += [l[3:] for l in git(["status", "--porcelain"], root).stdout.splitlines() if l.startswith("??") and l[3:] in files]
@@ -2211,7 +2489,7 @@ RISKY_RE = re.compile(r"auth|session|password|login|signup|permission|admin|migr
 
 def req_titles(root):
     """REQ id -> its heading or line text from requirements.md (for reports)."""
-    path = root / ".pumori" / "spec" / "requirements.md"
+    path = pdir(root) / "spec" / "requirements.md"
     titles = {}
     if path.exists():
         for line in path.read_text().splitlines():
@@ -2298,7 +2576,7 @@ def cmd_decide(a):
     line = f"- {now()[:10]} Orchestrator {DECIDED_TAG}: {a.question.strip()} → **{a.chose.strip()}**"
     if a.reason:
         line += f". {a.reason.strip()}"
-    path = root / ".pumori" / "decisions.md"
+    path = pdir(root) / "decisions.md"
     with Locked(root):
         text = path.read_text() if path.exists() else "# Decisions\n\n"
         path.write_text(text.rstrip("\n") + "\n" + line + "\n")
@@ -2307,7 +2585,7 @@ def cmd_decide(a):
 
 
 def decided_for_human(root):
-    path = root / ".pumori" / "decisions.md"
+    path = pdir(root) / "decisions.md"
     if not path.exists():
         return []
     return [l[2:].replace(f"Orchestrator {DECIDED_TAG}: ", "").strip()
@@ -2323,13 +2601,44 @@ def cmd_trace(a):
         print("\n".join(trace_markdown(rows)))
 
 
+def needs_human_items(root):
+    path = pdir(root) / "needs-human.md"
+    return [l[2:] for l in path.read_text().splitlines() if l.startswith("- ")] if path.exists() else []
+
+
+def cmd_needs_human(a):
+    """Steps only the human can do (a permission the agent was refused, credentials, store accounts, a destructive
+    file swap). Agents record them here and move on instead of retrying a refused action; the list goes into
+    HANDOFF.md (market-street: a blocked `rsync --delete` and a refused test-review were retried by agents)."""
+    root = repo_root()
+    path = pdir(root) / "needs-human.md"
+    if a.action == "add":
+        if not a.text:
+            die('usage: pumori needs-human add "<what the human must do>" [--why "..."]')
+        line = f"- {now()[:16]} {' '.join(a.text).strip()}" + (f" (why: {a.why.strip()})" if a.why else "")
+        with Locked(root):
+            text = path.read_text() if path.exists() else "# Needs the human\n\n"
+            path.write_text(text.rstrip("\n") + "\n" + line + "\n")
+        log(root, f"NEEDS HUMAN: {' '.join(a.text)[:140]}", "orchestrator")
+    print(json.dumps({"ok": True, "items": needs_human_items(root)}, indent=2))
+
+
+def handoff_path(root):
+    return pdir(root) / "HANDOFF.md" if feature_of(root) else root / "HANDOFF.md"
+
+
+def cmd_summary(a):
+    """Write HANDOFF.md from recorded state now, without running checks or committing. Run at each milestone close,
+    so a run stopped early still leaves a usable handoff (market-street stopped before release: no handoff at all)."""
+    root = repo_root()
+    text = handoff_text(root, [("Final checks", None, [])], None, dry=True)
+    handoff_path(root).write_text(text)
+    print(json.dumps({"ok": True, "handoff": str(handoff_path(root))}))
+
+
 def cmd_release(a):
     """Release without an agent: every fact in the handoff comes from recorded run state, so nothing is invented."""
     root = repo_root()
-    cfg = run_cfg(root)
-    st = state(root)
-    tasks = all_tasks(root)
-    lane, prof = lane_of(root)
     stack = stack_cfg(root)
     checks = []
     key = "verify_release" if "verify_release" in stack["commands"] else "verify"
@@ -2339,9 +2648,34 @@ def cmd_release(a):
                    full["output"].splitlines()[-12:]))
     docker = run(["docker", "info"], timeout=20).returncode == 0 if shutil.which("docker") else False
     staging = None
-    if docker and "staging_up" in stack["commands"] and not a.dry_run:
+    if docker and "staging_up" in stack["commands"] and not a.dry_run and not feature_of(root):
         r = run_stack(root, "staging_up", root, timeout=900)  # optional: never let it hold the release
         staging = {"ok": r["ok"], "output": r["output"][-1200:]}
+    text = handoff_text(root, checks, staging, a.dry_run)
+    if a.dry_run:
+        print(text)
+        print(json.dumps({"ok": full["ok"], "dry_run": True}))
+        return
+    hp = handoff_path(root)
+    hp.write_text(text)
+    with Locked(root):
+        git(["add", str(hp.relative_to(root))], root, check=True)
+        git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm", "release: handoff"], root)
+    log(root, f"release: verify {'PASS' if full['ok'] else 'FAIL'}, staging {'up' if staging and staging['ok'] else 'skipped'}", "release")
+    sweep_dbs(root, everything=not feature_of(root))  # handover: only the app, template and staging DBs remain
+    print(json.dumps({"ok": full["ok"], "handoff": str(hp), "staging": bool(staging and staging["ok"]),
+                      "verify_tail": full["output"][-800:]}, indent=2))
+    sys.exit(0 if full["ok"] else 1)
+
+
+def handoff_text(root, checks, staging, dry):
+    cfg = run_cfg(root)
+    st = state(root)
+    tasks = all_tasks(root)
+    lane, prof = lane_of(root)
+    stack = stack_cfg(root)
+    feat = feature_of(root)
+    a = argparse.Namespace(dry_run=dry)
     ports = cfg.get("ports", {})
     fmt = lambda u: u.format(**{**ports, "STAGING_WEB_PORT": int(ports.get("WEB_PORT", 0) or 0) + 1000})
     urls = {k: fmt(v) for k, v in stack.get("urls", {}).items()} if ports else {}
@@ -2351,7 +2685,8 @@ def cmd_release(a):
     for f in qa_files[-1:]:
         for b in load_json(f, {}).get("bugs", []):
             gaps.append(f"{b.get('severity', '?')}: {b.get('title', '')}")
-    base = git(["rev-list", "--max-parents=0", "HEAD"], root).stdout.split()[0]
+    base = (git(["merge-base", "HEAD", base_refs(root)[0]], root).stdout.strip() if feat and base_refs(root) else "") \
+        or git(["rev-list", "--max-parents=0", "HEAD"], root).stdout.split()[0]
     changed = git(["diff", "--name-only", base, "HEAD"], root).stdout.split()
     risky_re = re.compile(stack["risky_regex"], re.I) if stack.get("risky_regex") else RISKY_RE
     risky = [f for f in changed if risky_re.search(f) and not globs_match(f, stack.get("test_globs", []))]
@@ -2359,13 +2694,21 @@ def cmd_release(a):
     rounds = sum(st["tasks"].get(t, {}).get("rounds", 0) for t in tasks)
     L = [f"# HANDOFF · {cfg.get('project')}", "",
          f"Built by Pumori ({stack.get('name')}, lane {lane}) on {now()[:10]}. "
-         f"Every fact below comes from the run's recorded state.", "",
-         "## Run it", ""]
+         f"Every fact below comes from the run's recorded state.", ""]
+    if feat:
+        L += [f"Feature run `{feat['slug']}` on branch `{feat['branch']}`, based on `{feat['base']}` "
+              f"(last synced {st.get('sync', {}).get('at', 'never')}). Delivery: {feat.get('deliver', 'branch')}.", ""]
+    nh = needs_human_items(root)
+    if nh:
+        L += ["## Needs you", ""] + [f"- {x}" for x in nh] + [""]
+    L += ["## Run it", ""]
     L += [f"- `{stack['commands'].get('init', './init.sh')}`: start locally"] + [f"- {k}: {u}" for k, u in urls.items()]
     if staging:
         L.append(f"- Staging: up ({urls.get('staging_web', '')})" if staging["ok"] else
                  f"- Staging: didn't come up ({staging['output'].strip().splitlines()[-1][:160] if staging['output'].strip() else 'no output'}). "
                  f"The release is complete without it; retry with `{stack['commands'].get('staging_up', './staging.sh up')}` once Docker works.")
+    elif feat:
+        L.append(f"- Staging: not part of a feature run; the feature ships through `{feat['base']}` like any change.")
     else:
         L.append("- Staging: skipped. Docker isn't running" + (" (dry run)" if a.dry_run else "") +
                  f"; start Docker Desktop, then `{stack['commands'].get('staging_up', './staging.sh up')}`.")
@@ -2376,7 +2719,11 @@ def cmd_release(a):
     L += [""] + trace_markdown(req_trace(root))
     L += ["", "## Verification", ""]
     for name, ok, tail in checks:
-        L.append(f"- {name}: **{'PASS' if ok else 'FAIL'}**")
+        L.append(f"- {name}: **{'not run yet' if ok is None else 'PASS' if ok else 'FAIL'}**")
+    load_flakes = [f for f in st.get("flaky", []) if not f.get("blocking", True)]
+    if load_flakes:
+        L.append(f"- Load flakes (failed under machine load, passed alone): {len(load_flakes)}: "
+                 + ", ".join(f"{f['id']} ({f['task']}, load {f.get('load')})" for f in load_flakes[:8]))
     sat = [j for j in js if st["journeys"].get(j["id"], {}).get("satisfied")]
     L.append(f"- Hidden user journeys: **{len(sat)}/{len(js)}** satisfied (3 independent judge votes each)")
     L.append(f"- QA cycles: {sum(m.get('qa_cycles', 0) for m in st['milestones'].values())}")
@@ -2399,20 +2746,7 @@ def cmd_release(a):
     L += ["", "## Effort", "", f"- Budget: {b['units']:,} units ({b['pct']}% of cap); fix rounds: {rounds}", "",
           "## Next", "", "- Request changes with `/pumori:change \"…\"`.",
           "- Production deploys are yours; the factory never deploys to production."]
-    text = "\n".join(L) + "\n"
-    if a.dry_run:
-        print(text)
-        print(json.dumps({"ok": full["ok"], "dry_run": True}))
-        return
-    (root / "HANDOFF.md").write_text(text)
-    with Locked(root):
-        git(["add", "HANDOFF.md"], root, check=True)
-        git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm", "release: handoff"], root)
-    log(root, f"release: verify {'PASS' if full['ok'] else 'FAIL'}, staging {'up' if staging and staging['ok'] else 'skipped'}", "release")
-    swept = sweep_dbs(root, everything=True)  # handover: only the app, template and staging DBs remain
-    print(json.dumps({"ok": full["ok"], "handoff": str(root / "HANDOFF.md"), "staging": bool(staging and staging["ok"]),
-                      "risky_files": len(risky), "verify_tail": full["output"][-800:]}, indent=2))
-    sys.exit(0 if full["ok"] else 1)
+    return "\n".join(L) + "\n"
 
 
 def cmd_bench_setup(a):
@@ -2440,11 +2774,575 @@ def cmd_bench_setup(a):
     print(json.dumps({**info, "benchmark": a.bench, "journeys": len(list(scen.glob("SC-*.md")))}, indent=2))
 
 
+# ---------- feature mode: one feature in a shared repository ----------
+SYNC_EVERY_S = 10 * 60
+FEATURE_EXCLUDES = [".claude/worktrees/", ".pumori/features/*/runtime/"]
+
+
+def _slugify(text):
+    return re.sub(r"-+", "-", re.sub(r"[^a-z0-9-]", "-", text.lower())).strip("-")[:40]
+
+
+def main_checkout(common):
+    return pathlib.Path(common).parent
+
+
+def worktree_branches(root):
+    """{branch: worktree path} for every worktree of the repo."""
+    out, path = {}, None
+    for line in git(["worktree", "list", "--porcelain"], root).stdout.splitlines():
+        if line.startswith("worktree "):
+            path = line[9:]
+        elif line.startswith("branch refs/heads/") and path:
+            out[line[len("branch refs/heads/"):]] = path
+    return out
+
+
+def is_ancestor(root, a, b):
+    return git(["merge-base", "--is-ancestor", a, b], root).returncode == 0
+
+
+def env_rewrite(text, used_ports, slug):
+    """A feature's own .env: same settings as the human's, but its own app ports and DB, so its QA boot and dev
+    DB never collide with the human's dev server or another feature run."""
+    vals = dict(re.findall(r"^([A-Z_][A-Z0-9_]*)=(.*)$", text, re.M))
+    subs = {}
+    for key, start in (("API_PORT", 4600), ("WEB_PORT", 3100)):
+        old = vals.get(key, "").strip().strip("'\"")
+        port = start + int(hashlib.sha1(slug.encode()).hexdigest(), 16) % 400
+        while port in used_ports or port + 1000 in used_ports:
+            port += 1
+        port = free_port(port)
+        while port in used_ports:
+            port = free_port(port + 1)
+        used_ports.add(port)
+        subs[key] = (old, str(port))
+    old_db = vals.get("DB_NAME", "").strip().strip("'\"")
+    new_db = (re.sub(r"[^a-z0-9_]", "_", f"{old_db or 'app'}_f_{slug}".lower()))[:60]
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^([A-Z_][A-Z0-9_]*)=(.*)$", line)
+        if m:
+            k, v = m.groups()
+            if k in subs:
+                v = subs[k][1]
+            elif k == "DB_NAME":
+                v = new_db
+            else:
+                for old, new in subs.values():
+                    if old:
+                        v = re.sub(rf":{re.escape(old)}\b", f":{new}", v)
+                if old_db:
+                    v = re.sub(rf"/{re.escape(old_db)}\b", f"/{new_db}", v)
+            line = f"{k}={v}"
+        out.append(line)
+    return "\n".join(out) + "\n", {"API_PORT": subs["API_PORT"][1], "WEB_PORT": subs["WEB_PORT"][1], "DB_NAME": new_db}
+
+
+def feature_start(a):
+    here = checkout_root()
+    common = git_common(here) or die("not inside a git repository")
+    if common.name != ".git":
+        die("feature mode needs a normal (non-bare) repository")
+    main = main_checkout(common)
+    slug = _slugify(a.slug)
+    if not slug:
+        die("give the feature a short name, e.g. `pumori feature start daily-quests --brief brief.md`")
+    reg = registry(common)
+    if slug in reg and reg[slug].get("status") not in ("removed",):
+        die(f"feature {slug} already exists (home {reg[slug]['home']}); use another name or `pumori feature remove {slug}`")
+    base = a.base or git(["rev-parse", "--abbrev-ref", "HEAD"], here).stdout.strip()
+    if not base or base == "HEAD":
+        base = "main"
+    if git(["rev-parse", "--verify", "--quiet", base + "^{commit}"], here).returncode != 0:
+        die(f"base branch {base} not found")
+    remote = git(["remote"], here).stdout.split()
+    if "origin" in remote:
+        run(["git", "fetch", "-q", "origin", base], cwd=here, timeout=90)  # best effort; offline is fine
+    start = base
+    if git(["rev-parse", "--verify", "--quiet", f"origin/{base}^{{commit}}"], here).returncode == 0 \
+            and is_ancestor(here, base, f"origin/{base}"):
+        start = f"origin/{base}"  # teammates pushed more than the local base has
+    brief = pathlib.Path(a.brief).expanduser() if a.brief else None
+    if brief and not brief.exists():
+        die(f"brief not found: {brief}")
+    stack_src = pathlib.Path(a.stack_file).expanduser() if a.stack_file else None
+    branch = FEATURE_PREFIX + slug
+    if git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], here).returncode == 0:
+        die(f"branch {branch} already exists; pick another feature name")
+    home = main / ".claude" / "worktrees" / f"pumori-{slug}"
+    # keep worktrees and feature runtime state out of everyone's `git status`, without editing a tracked file
+    exclude = common / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    ex_text = exclude.read_text() if exclude.exists() else ""
+    missing = [p for p in FEATURE_EXCLUDES if p not in ex_text.splitlines()]
+    if missing:
+        exclude.write_text(ex_text.rstrip("\n") + ("\n" if ex_text else "") + "# pumori feature runs\n" + "\n".join(missing) + "\n")
+    home.parent.mkdir(parents=True, exist_ok=True)
+    w = git(["worktree", "add", "-q", "-b", branch, str(home), start], here)
+    if w.returncode != 0:
+        die(f"could not create the feature worktree: {w.stderr.strip()}")
+    home = checkout_root(str(home))
+    start_sha = git(["rev-parse", "HEAD"], home).stdout.strip()
+    (common / "pumori").mkdir(exist_ok=True)
+    with open(common / "pumori" / "registry.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry(common)
+        reg[slug] = {"home": str(home), "branch": branch, "base": base, "deliver": a.deliver or "branch", "created": now(),
+                     "status": "running", "start_sha": start_sha, "claims": []}
+        save_registry(common, reg)
+    _FEATURES.clear()
+    fdir = pdir(home)
+    (fdir / "spec").mkdir(parents=True, exist_ok=True)
+    (fdir / "design").mkdir(parents=True, exist_ok=True)
+    # stack: the repo's own (onboarded) stack.json, or one given; without it the skill runs the onboarder first
+    src = stack_src or (home / ".pumori" / "stack.json")
+    if src.exists():
+        shutil.copy(src, fdir / "stack.json")
+    if brief:
+        shutil.copy(brief, fdir / "prd.md")
+    repo_lessons = home / ".pumori" / "lessons.md"
+    (fdir / "lessons.md").write_text(
+        (repo_lessons.read_text() if repo_lessons.exists() else "# Lessons\n\nRules learned during this run. Every agent reads this.\n"))
+    (fdir / "decisions.md").write_text(f"# Decisions · feature {slug}\n\n")
+    # own ports and DB
+    used = set()
+    for s2, f2 in reg.items():
+        e2 = pathlib.Path(f2.get("home", "")) / ".env"
+        if e2.exists():
+            used |= {int(x) for x in re.findall(r"^(?:API|WEB)_PORT=(\d+)", e2.read_text(), re.M)}
+    ports = {}
+    main_env = main / ".env"
+    if main_env.exists():
+        used |= {int(x) for x in re.findall(r"^(?:API|WEB)_PORT=(\d+)", main_env.read_text(), re.M)}
+        text, ports = env_rewrite(main_env.read_text(), used, slug.replace("-", "_"))
+        (home / ".env").write_text(text)
+    prd_text = brief.read_text() if brief else ""
+    lane = a.lane or {"L": "M"}.get(size_prd(prd_text), size_prd(prd_text))  # one feature: lane L only when asked
+    project = f"{_slugify(main.name)}--{slug}"
+    save_json(fdir / "run.json", {
+        "project": project, "stack": load_json(fdir / "stack.json", {}).get("name", "adopted"), "created_at": now(),
+        "kind": "feature", "feature": slug, "branch": branch, "base": base, "lane": lane, "ports": ports,
+        "limits": {"budget_units": a.budget or DEFAULTS["budget_units"]}, "pipeline_tests": True})
+    if a.autopilot:
+        save_json(fdir / "autopilot.json", {"approve_spec": True, "variant": "a", "accept": True,
+                                            "fixed_journeys": False, "decide_everything": True})
+    st = state(home)
+    st.update({"started_at": now(), "stage": "intake",
+               "sync": {"at": now(), "checked": time.time(), "heads": {r: git(["rev-parse", r], home).stdout.strip()
+                                                                       for r in base_refs(home)}}})
+    save_state(home, st)
+    (HOME / "scenarios" / project).mkdir(parents=True, exist_ok=True)
+    git(["add", "--", str(fdir.relative_to(home))], home, check=True)
+    git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm",
+         f"chore(pumori): start feature {slug} from {start}"], home, check=True)
+    log(home, f"feature {slug} started on {branch} from {start} ({start_sha[:8]}), home {home}", "orchestrator")
+    print(json.dumps({"ok": True, "feature": slug, "home": str(home), "branch": branch, "base": base,
+                      "started_from": start, "pumori_dir": str(fdir), "lane": lane, "ports": ports,
+                      "needs_stack": not (fdir / "stack.json").exists(), "deliver": a.deliver or "branch",
+                      "next": f"cd {home} && pumori status"}, indent=2))
+
+
+def feature_list(a):
+    common = git_common(os.getcwd()) or die("not inside a git repository")
+    rows = []
+    for slug, f in registry(common).items():
+        row = {"feature": slug, **{k: f.get(k) for k in ("status", "branch", "base", "home", "deliver", "created")}}
+        if pathlib.Path(f.get("home", "")).exists() and f.get("status") != "removed":
+            _FEATURES.clear()
+            try:
+                d = status_data(pathlib.Path(f["home"]))
+                row.update({"stage": d["stage"], "tasks": d["tasks"]})
+            except (Exception, SystemExit):
+                pass
+        rows.append(row)
+    print(json.dumps(rows, indent=2))
+
+
+def open_sync_task(root):
+    st = state(root)
+    return next((tid for tid, t in all_tasks(root).items() if t.get("sync")
+                 and st["tasks"].get(tid, {}).get("status") not in ("passed", "dropped")), None)
+
+
+def make_sync_task(root, refs, conflicts, output):
+    """Teammates' changes don't merge cleanly (or break the checks once merged): one developer task brings them in.
+    Its worktree starts with the merge already done (conflict markers in place), so it only resolves."""
+    n = 1 + sum(1 for t in all_tasks(root) if t.startswith("SYNC-"))
+    tid = f"SYNC-{n}"
+    f = feature_of(root)
+    why = (f"Merging {', '.join(refs)} into {f['branch']} conflicts in: {', '.join(conflicts)}." if conflicts else
+           f"{', '.join(refs)} merges cleanly into {f['branch']}, but the checks fail afterwards:\n{output[-1500:]}")
+    task = {"id": tid, "title": f"Bring in teammates' changes from {f['base']}", "area": "fullstack",
+            "description": why + "\nYour worktree already has this merge in progress (or committed). Resolve every "
+            "conflict keeping BOTH sides' intent: teammates' changes stay as they wrote them, and this feature's "
+            "behaviour stays as planned. Adapt this feature's code to their changes, not the other way round. Do not "
+            "rewrite their code or tests beyond what the merge needs. Then `git add` the files, `git commit` (no "
+            "message edit needed), run ./verify --quick and the feature's tests, and hand off.",
+            "criteria": [], "files": conflicts or ["**"], "test_files": [], "deps": [], "origin": "fix",
+            "fixes_main": True, "allow_green": True, "green_reason": "brings in upstream changes; no new behaviour",
+            "sync": {"refs": refs, "conflicts": conflicts}}
+    doc = tasks_doc(root)
+    st = state(root)
+    target = next((m for m in doc.get("milestones", []) if st["milestones"].get(m["id"], {}).get("status") != "done"), None)
+    import contextlib, io
+    with contextlib.redirect_stdout(io.StringIO()):
+        _add_tasks(root, {"milestone": target["id"] if target else None, "tasks": [task]})
+    st = state(root)
+    st["tasks"].setdefault(tid, {"status": "todo", "rounds": 0, "history": []})["tests_committed"] = True
+    save_state(root, st)
+    paths = [str((pdir(root) / "tasks.json").relative_to(root))]
+    git(["add", "--", *paths], root)
+    git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm", f"plan: {tid}", "--", *paths], root)
+    log(root, f"{tid}: {why[:160]}", "pumori")
+    return tid
+
+
+def feature_sync(root, force=False):
+    """Keep the feature branch current with its base, often, so conflicts stay small. Clean merges that keep the
+    checks green land at once; anything else becomes one SYNC task for a developer. Never touches the base."""
+    f = feature_of(root)
+    if not f:
+        return {"ok": True, "skipped": "not a feature run"}
+    st = state(root)
+    sync = st.get("sync", {})
+    if not force and time.time() - sync.get("checked", 0) < SYNC_EVERY_S:
+        return {"ok": True, "skipped": "checked recently"}
+    if "origin" in git(["remote"], root).stdout.split():
+        run(["git", "fetch", "-q", "origin", f["base"]], cwd=root, timeout=90)
+    behind = [r for r in base_refs(root) if not is_ancestor(root, r, "HEAD")]
+    pending = open_sync_task(root)
+    with Locked(root):
+        st = state(root)
+        st.setdefault("sync", {})["checked"] = time.time()
+        save_state(root, st)
+    if not behind:
+        with Locked(root):
+            st = state(root)
+            st["sync"].update({"at": now(), "behind": []})
+            save_state(root, st)
+        return {"ok": True, "up_to_date": True}
+    if pending:
+        return {"ok": False, "pending": pending, "behind": behind,
+                "why": f"{pending} is bringing in the base's changes; it must merge first"}
+    with Locked(root):
+        before = git(["rev-parse", "HEAD"], root).stdout.strip()
+        vwt = clean_checkout(root, before) or die("could not prepare the verify worktree")
+        conflicts, merged_refs = [], []
+        for r in behind:
+            m = git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "merge", "--no-ff", "-q",
+                     "-m", f"sync: merge {r} into {f['branch']}", r], vwt)
+            if m.returncode != 0:
+                conflicts = git(["diff", "--name-only", "--diff-filter=U"], vwt).stdout.split()
+                git(["merge", "--abort"], vwt)
+                break
+            merged_refs.append(r)
+        if conflicts:
+            tid = make_sync_task(root, behind, conflicts, "")
+            return {"ok": False, "conflicts": conflicts, "task": tid, "behind": behind}
+        quick = run_stack(root, "verify_quick", vwt)
+        mine = [x for tid, t in all_tasks(root).items() if st["tasks"].get(tid, {}).get("status") == "passed"
+                for x in runnable(root, t.get("test_files", []))]
+        mine = [x for x in mine if (vwt / x).exists() and x not in set(e2e_files(root, mine))]
+        tests = run_stack(root, "verify_tests", vwt, mine) if quick["ok"] and mine else quick
+        if not (quick["ok"] and tests["ok"]):
+            out_ = (quick if not quick["ok"] else tests)["output"]
+            if env_failure_sign(out_):
+                return {"ok": False, "environment": True, "output": out_[-1500:]}
+            tid = make_sync_task(root, behind, [], out_)
+            return {"ok": False, "task": tid, "behind": behind, "output": out_[-1500:]}
+        merged = git(["rev-parse", "HEAD"], vwt).stdout.strip()
+        if git(["rev-parse", "HEAD"], root).stdout.strip() != before or \
+                git(["merge", "--ff-only", "-q", merged], root).returncode != 0:
+            return {"ok": False, "environment": True, "why": "the feature checkout moved during the sync; try again"}
+        refresh_baseline(root)
+        st = state(root)
+        st["sync"].update({"at": now(), "behind": [], "merged": merged,
+                           "heads": {r: git(["rev-parse", r], root).stdout.strip() for r in base_refs(root)}})
+        save_state(root, st)
+    log(root, f"synced with {', '.join(merged_refs)}: clean, checks green ({merged[:8]})", "pumori")
+    return {"ok": True, "merged": merged_refs, "sha": merged}
+
+
+def refresh_baseline(root):
+    """Tests teammates added upstream are part of the baseline from now on (they must keep passing)."""
+    base = load_json(rt(root) / "baseline-tests.json")
+    if base is None:
+        return
+    globs = stack_cfg(root).get("test_globs", [])
+    task_files = {x for t in all_tasks(root).values() for x in t.get("test_files", [])}
+    tracked = [x for x in git(["ls-files"], root).stdout.splitlines() if globs_match(x, globs) and x not in task_files]
+    save_json(rt(root) / "baseline-tests.json", sorted(set(base) | set(tracked)))
+
+
+def cmd_task_worktree(a):
+    """Create (or return) a task's worktree, branched from the run's branch. In feature mode every task branches
+    from the FEATURE branch, never from main or the human's checkout. A SYNC task's worktree starts with the base
+    merge in progress, conflict markers in place."""
+    root = repo_root()
+    t = all_tasks(root).get(a.task) or die(f"unknown task {a.task}", as_json=True)
+    f = feature_of(root)
+    branch = (f["branch"] + "--" + a.task) if f else f"pumori-{a.task.lower()}"
+    wt = root / ".claude" / "worktrees" / a.task
+    with Locked(root):
+        st = state(root)
+        ts = st["tasks"].setdefault(a.task, {"status": "todo", "rounds": 0, "history": []})
+        if (wt / ".git").exists():
+            print(json.dumps({"ok": True, "worktree": str(wt), "branch": branch, "reused": True}))
+            return
+        git(["worktree", "prune"], root)
+        exists = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
+        if exists and ts.get("rounds", 0) == 0:  # reopened or retried from scratch: a fresh branch
+            git(["branch", "-D", branch], root)
+            exists = False
+        wt.parent.mkdir(parents=True, exist_ok=True)
+        r = git(["worktree", "add", "-q", str(wt), branch] if exists else
+                ["worktree", "add", "-q", "-b", branch, str(wt), home_branch(root)], root)
+        if r.returncode != 0:
+            die(f"could not create worktree: {r.stderr.strip()}", as_json=True)
+        copy_env(root, wt)
+        res = {"ok": True, "worktree": str(wt), "branch": branch, "reused": exists}
+        if t.get("sync") and not exists:
+            refs = [x for x in t["sync"]["refs"] if not is_ancestor(root, x, branch)]
+            for ref in refs:
+                m = git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "merge", "--no-ff", "-q",
+                         "-m", f"sync: merge {ref} into {f['branch'] if f else 'main'}", ref], wt)
+                if m.returncode != 0:
+                    res["merging"] = ref
+                    res["conflicts"] = git(["diff", "--name-only", "--diff-filter=U"], wt).stdout.split()
+                    break
+    print(json.dumps(res, indent=2))
+
+
+def hotspots(root, days=14):
+    """Where this feature would collide with other people: files the base changed recently, files other people's
+    unmerged branches change, and files other feature runs claimed. The Architect plans around them."""
+    f = feature_of(root)
+    base = f["base"] if f else "main"
+    own = f["branch"] if f else None
+    recent = collections.Counter(x for x in git(["log", f"--since={days}.days", "--name-only", "--format=", base],
+                                                root).stdout.splitlines() if x.strip())
+    inflight = {}
+    refs = git(["for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin"], root).stdout.split()
+    for ref in refs[:200]:
+        if ref in (base, f"origin/{base}", "origin/HEAD", "origin") or (own and (ref == own or ref.startswith(own + "--"))):
+            continue
+        if ref.startswith(FEATURE_PREFIX) and "--" in ref:
+            continue  # another feature's task branch: its claims cover it
+        if is_ancestor(root, ref, base):
+            continue
+        files = [x for x in git(["diff", "--name-only", f"{base}...{ref}"], root).stdout.split()
+                 if not x.startswith(".pumori/")]  # run records, unique per run: never a real conflict
+        if files:
+            inflight[ref] = files[:300]
+    others = {}
+    common = git_common(root)
+    for slug, g in registry(common).items():
+        if (not f or slug != f["slug"]) and g.get("status") == "running" and g.get("claims"):
+            others[slug] = g["claims"]
+    index = collections.defaultdict(list)
+    for ref, files in inflight.items():
+        for x in files:
+            index[x].append(f"branch {ref}")
+    for slug, globs_ in others.items():
+        for x in globs_:
+            index[x].append(f"feature {slug}")
+    return {"base": base, "days": days, "recent_top": recent.most_common(40),
+            "inflight_branches": {k: len(v) for k, v in inflight.items()},
+            "other_features": others, "contested": dict(sorted(index.items())[:400])}
+
+
+def plan_overlaps(root, tasks):
+    """Task files that other people are changing right now (feature mode); validate-plan reports them."""
+    h = hotspots(root)
+    contested = h["contested"]
+    hot = {x for x, n in h["recent_top"] if n >= 3}
+    out = []
+    for tid, t in tasks.items():
+        for g in t.get("files", []):
+            who = sorted({w for x, ws in contested.items() if x == g or fnmatch.fnmatch(x, g) or fnmatch.fnmatch(g, x)
+                          for w in ws})
+            if who:
+                out.append(f"{tid}: {g} is also being changed by {', '.join(who[:4])}: keep the edit small and "
+                           "additive, or move it into a late integration task")
+            elif any(x == g or fnmatch.fnmatch(x, g) for x in hot):
+                out.append(f"{tid}: {g} changes often on {h['base']}: keep the edit small and additive")
+    return out
+
+
+def record_claims(root):
+    f = feature_of(root)
+    if not f:
+        return
+    st = state(root)
+    files = sorted({g for tid, t in all_tasks(root).items() if st["tasks"].get(tid, {}).get("status") != "dropped"
+                    for g in t.get("files", []) if g != "**"})
+    common = git_common(root)
+    with open(common / "pumori" / "registry.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry(common)
+        if f["slug"] in reg:
+            reg[f["slug"]]["claims"] = files
+            save_registry(common, reg)
+
+
+def feature_finish(a):
+    root = repo_root()
+    f = feature_of(root) or die("not a feature run (cd into the feature's home checkout)")
+    st = state(root)
+    open_ = [tid for tid in all_tasks(root) if st["tasks"].get(tid, {}).get("status") not in ("passed", "dropped")]
+    if open_:
+        die(f"tasks still open: {', '.join(open_)}", as_json=True)
+    s = feature_sync(root, force=True)
+    if not s.get("ok"):
+        print(json.dumps({"ok": False, "stage": "sync", **s,
+                          "hint": "the base moved and needs work first: build the SYNC task (pumori next), then finish again"},
+                         indent=2))
+        sys.exit(1)
+    stack = stack_cfg(root)
+    key = "verify_release" if a.release and "verify_release" in stack["commands"] else "verify"
+    full = run_stack(root, key, clean_checkout(root, git(["rev-parse", "HEAD"], root).stdout.strip()) or root,
+                     timeout=3600)
+    if not full["ok"] and not env_failure_sign(full["output"]):
+        wait_for_quiet()
+        again = run_stack(root, key, clean_checkout(root, git(["rev-parse", "HEAD"], root).stdout.strip()) or root,
+                          timeout=3600)
+        if again["ok"]:
+            full = again
+    deliver = a.deliver or f.get("deliver", "branch")
+    checks = [(f"Full `{stack['commands'][key]}` on the feature branch, synced with {f['base']}", full["ok"],
+               full["output"].splitlines()[-12:])]
+    hp = handoff_path(root)
+    hp.write_text(handoff_text(root, checks, None, False))
+    with Locked(root):
+        git(["add", str(hp.relative_to(root))], root)
+        git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "commit", "-qm",
+             f"feature {f['slug']}: handoff"], root)
+    res = {"ok": full["ok"], "feature": f["slug"], "branch": f["branch"], "base": f["base"], "handoff": str(hp),
+           "verify_tail": full["output"][-800:], "deliver": deliver}
+    if not full["ok"]:
+        res["delivered"] = False
+        res["hint"] = "the full check fails on the synced feature branch; add a fix task (pumori add-tasks) and finish again"
+        print(json.dumps(res, indent=2))
+        sys.exit(1)
+    tip = git(["rev-parse", "HEAD"], root).stdout.strip()
+    if deliver == "merge":
+        # only a fast-forward of the base, and only through a clean checkout of it: never rewrite anyone's work
+        wts = worktree_branches(root)
+        if not is_ancestor(root, f["base"], tip):
+            res.update({"delivered": False, "why": f"{f['base']} moved after the sync; run finish again"})
+        elif f["base"] in wts:
+            m = git(["merge", "--ff-only", "-q", f["branch"]], wts[f["base"]])
+            res.update({"delivered": m.returncode == 0, "merged_in": wts[f["base"]],
+                        **({} if m.returncode == 0 else {"why": (m.stdout + m.stderr).strip()[-400:] +
+                                                         " (the base checkout has local changes in these files; "
+                                                         "merge the branch yourself when it is clean)"})})
+        else:
+            old = git(["rev-parse", f["base"]], root).stdout.strip()
+            u = git(["update-ref", f"refs/heads/{f['base']}", tip, old], root)
+            res.update({"delivered": u.returncode == 0})
+    elif deliver == "pr":
+        if "origin" not in git(["remote"], root).stdout.split():
+            res.update({"delivered": False, "why": "no `origin` remote to open a pull request on"})
+        else:
+            p = run(["git", "push", "-q", "-u", "origin", f["branch"]], cwd=root, timeout=180)
+            res["pushed"] = p.returncode == 0
+            if p.returncode == 0 and shutil.which("gh"):
+                title = (pdir(root) / "prd.md").read_text().strip().splitlines()[0].lstrip("# ").strip()[:70] \
+                    if (pdir(root) / "prd.md").exists() else f"Feature: {f['slug']}"
+                pr = run(["gh", "pr", "create", "--base", f["base"], "--head", f["branch"], "--title", title,
+                          "--body-file", str(hp)], cwd=root, timeout=120)
+                res.update({"delivered": pr.returncode == 0, "pr": pr.stdout.strip()[-200:] or pr.stderr.strip()[-300:]})
+            else:
+                res.update({"delivered": p.returncode == 0, "why": None if p.returncode == 0 else p.stderr.strip()[-300:]})
+    else:
+        res.update({"delivered": True, "how": f"branch {f['branch']} is ready: review HANDOFF, then merge it into "
+                                              f"{f['base']} (git merge --no-ff {f['branch']})"})
+    # tidy up: task and verify worktrees go, the home stays for the human to look at
+    for wt in sorted((root / ".claude" / "worktrees").glob("*")) if (root / ".claude" / "worktrees").exists() else []:
+        git(["worktree", "remove", "--force", str(wt)], root)
+    for br in git(["for-each-ref", "--format=%(refname:short)", f"refs/heads/{f['branch']}--*"], root).stdout.split():
+        if is_ancestor(root, br, tip):
+            git(["branch", "-D", br], root)
+    sweep_dbs(root)
+    common = git_common(root)
+    with open(common / "pumori" / "registry.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry(common)
+        reg[f["slug"]].update({"status": "finished", "finished": now(), "delivered": res.get("delivered"),
+                               "claims": []})
+        save_registry(common, reg)
+    with Locked(root):
+        st = state(root)
+        st["stage"] = "accept"
+        save_state(root, st)
+    log(root, f"feature {f['slug']} finished: verify PASS, delivery {deliver}: "
+              f"{'done' if res.get('delivered') else 'not done (' + str(res.get('why')) + ')'}", "release")
+    print(json.dumps(res, indent=2))
+
+
+def feature_remove(a):
+    common = git_common(os.getcwd()) or die("not inside a git repository")
+    reg = registry(common)
+    f = reg.get(a.slug) or die(f"unknown feature {a.slug}")
+    home = pathlib.Path(f["home"])
+    main = main_checkout(common)
+    if home.exists():
+        nested = home / ".claude" / "worktrees"
+        for wt in sorted(nested.glob("*")) if nested.exists() else []:
+            git(["worktree", "remove", "--force", str(wt)], main)
+        dirty = git(["status", "--porcelain", "--untracked-files=no"], home).stdout.strip()
+        if dirty and not a.force:
+            die(f"{home} has uncommitted changes; commit them or pass --force")
+        git(["worktree", "remove"] + (["--force"] if a.force else []) + [str(home)], main)
+    git(["worktree", "prune"], main)
+    kept = f["branch"]
+    if a.delete_branch:
+        git(["branch", "-D", f["branch"]], main)
+        kept = None
+    for br in git(["for-each-ref", "--format=%(refname:short)", f"refs/heads/{f['branch']}--*"], main).stdout.split():
+        git(["branch", "-D", br], main)
+    with open(common / "pumori" / "registry.lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        reg = registry(common)
+        reg[a.slug].update({"status": "removed", "removed": now(), "claims": []})
+        save_registry(common, reg)
+    print(json.dumps({"ok": True, "removed": a.slug, "branch_kept": kept,
+                      "note": "the feature's dev and test DBs, if any, stay; drop them with the stack's DB tools"}))
+
+
+def cmd_feature(a):
+    if a.action == "start":
+        return feature_start(a)
+    if a.action == "list":
+        return feature_list(a)
+    if a.action == "remove":
+        if not a.slug:
+            die("usage: pumori feature remove <name> [--force] [--delete-branch]")
+        return feature_remove(a)
+    root = repo_root()
+    if a.action == "sync":
+        r = feature_sync(root, force=True)
+        print(json.dumps(r, indent=2))
+        sys.exit(0 if r.get("ok") else 1)
+    if a.action == "hotspots":
+        print(json.dumps(hotspots(root, a.days), indent=2))
+        return
+    if a.action == "finish":
+        return feature_finish(a)
+    if a.action == "status":
+        f = feature_of(root) or die("not a feature run")
+        print(json.dumps({**f, "pumori_dir": str(pdir(root)), "sync": state(root).get("sync", {}),
+                          "behind": [r for r in base_refs(root) if not is_ancestor(root, r, "HEAD")],
+                          **status_data(root)}, indent=2, default=str))
+
+
 # ---------- Claude Code hooks ----------
 WRITE_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 READ_TOOLS = {"Read", "Grep", "Glob"}
 SCENARIO_ROLES = {"pumori:pm", "pumori:planner", "pumori:qa", "pumori:judge"}
-STATE_FILES = re.compile(r"\.pumori/runtime/(state\.json|progress\.log|verdicts|baseline-tests\.json|budget)")
+STATE_FILES = re.compile(r"\.pumori/(features/[^/]+/)?runtime/(state\.json|progress\.log|verdicts|baseline-tests\.json|budget)")
+RUNTIME_RE = r"^\.pumori/(features/[^/]+/)?runtime/"
 
 
 def deny(reason):
@@ -2463,10 +3361,22 @@ def hook_pretool(data):
     ti = data.get("tool_input") or {}
     agent = data.get("agent_type") or ""
     cwd = data.get("cwd") or os.getcwd()
+    import contextlib, io
     try:
-        root = repo_root(cwd)
+        with contextlib.redirect_stderr(io.StringIO()):  # a hook stays quiet outside Pumori projects
+            root = repo_root(cwd)
     except SystemExit:
-        return  # not a Pumori project: never interfere
+        # not a Pumori project, but a feature run may be active in this repo: keep role agents out of the
+        # human's own checkout (their cwd defaults to it)
+        common = git_common(cwd) if os.path.isdir(cwd) else None
+        target0 = ti.get("file_path") or ti.get("notebook_path") or ""
+        running = [f_ for f_ in registry(common).values() if f_.get("status") == "running"] if common else []
+        if running and agent.startswith(ROLE_PREFIX) and tool in WRITE_TOOLS and target0:
+            t0 = os.path.realpath(target0 if os.path.isabs(target0) else os.path.join(cwd, target0))
+            if not any(t0.startswith(f_["home"] + os.sep) for f_ in running) and not t0.startswith(str(HOME)):
+                deny("a Pumori feature run is active and this is not its checkout: work in "
+                     + ", ".join(f_["home"] for f_ in running) + " (cd there first)")
+        return
     text = json.dumps(ti)
     scen = str(HOME / "scenarios")
     # 0. Pumori's own source is read-only from inside project runs
@@ -2481,7 +3391,7 @@ def hook_pretool(data):
             deny("hidden user journeys are only visible to the PM, QA and Judge roles")
         if tool in WRITE_TOOLS and agent not in ("pumori:pm", "pumori:planner"):
             deny("only the PM (or Planner) writes journeys")
-        if agent in ("pumori:pm", "pumori:planner") and (load_json(root / ".pumori" / "autopilot.json", {}) or {}).get("fixed_journeys"):
+        if agent in ("pumori:pm", "pumori:planner") and (load_json(pdir(root) / "autopilot.json", {}) or {}).get("fixed_journeys"):
             deny("journeys are fixed for this run; the PM must not read or write them (keeps the score honest)")
     # 2. run state is owned by the pumori CLI
     target = ti.get("file_path") or ti.get("notebook_path") or ""
@@ -2514,6 +3424,18 @@ def hook_pretool(data):
             rel = target
         tglobs = stack_cfg(root).get("test_globs", [])
         is_test = globs_match(rel, tglobs)
+        feat = feature_of(root)
+        if feat and agent.startswith(ROLE_PREFIX) and not str(tpath).startswith(str(root) + os.sep) \
+                and not str(tpath).startswith(str(HOME)):
+            deny(f"feature run {feat['slug']}: write only inside its checkout {root} (and its task worktrees); other "
+                 "checkouts belong to other people")
+        if not feat and agent.startswith(ROLE_PREFIX):
+            running = [f_ for f_ in registry(git_common(root)).values() if f_.get("status") == "running"]
+            in_worktrees = "/.claude/worktrees/" in str(tpath)
+            if running and not in_worktrees and str(tpath).startswith(str(root) + os.sep) \
+                    and state(root).get("stage") not in ("build", "plan", "spec", "design", "questions", "challenge"):
+                deny("a Pumori feature run is active and this is the human's own checkout: work in the feature's "
+                     "checkout (" + ", ".join(f_["home"] for f_ in running) + "), e.g. `cd <home>` first")
         if is_runner_config(rel) and agent and agent.startswith("pumori:") and agent != "pumori:test-designer":
             deny(f"{rel} is a test runner config. It changes only through `pumori amend-test config` (the Test "
                  "Designer edits it on main, the Reviewer approves). Put the needed change in your handoff (not_done).")
@@ -2538,7 +3460,7 @@ def hook_pretool(data):
             if rel.startswith(".pumori/") or rel in ("AGENTS.md", "CLAUDE.md"):
                 deny("spec, plan and rules are owned by PM/Architect; note needed changes in your handoff")
         if agent == "pumori:test-designer" and not is_test and not is_runner_config(rel) \
-                and not rel.startswith(".pumori/runtime/prewrite/"):
+                and not re.match(RUNTIME_RE + "prewrite/", rel):
             deny(f"test designers write only test files ({', '.join(tglobs[:3])}…)")
         if agent == "pumori:designer":
             allowed = [".pumori/**", "docs/**"] + stack_cfg(root).get("designer_paths", [])
@@ -2547,7 +3469,7 @@ def hook_pretool(data):
                      "tests in CR-1). Write mockups and docs; put the change you want in chosen.md for the Architect to plan.")
         if agent in ("pumori:reviewer", "pumori:judge"):
             deny("this role is read-only")
-        if agent == "pumori:qa" and not rel.startswith(".pumori/runtime/qa"):
+        if agent == "pumori:qa" and not re.match(RUNTIME_RE + "qa", rel):
             deny("QA writes only under .pumori/runtime/qa/ (reports, scratch scripts, screenshots)")
     # 4. budget guard (only for Pumori role agents, so the human session is never locked out)
     if agent.startswith(ROLE_PREFIX) and data.get("transcript_path"):
@@ -2619,6 +3541,7 @@ def main():
     s = sub.add_parser("start-task"); s.add_argument("task")
     s = sub.add_parser("handoff"); s.add_argument("task")
     s = sub.add_parser("record"); s.add_argument("kind"); s.add_argument("ident")
+    s.add_argument("--ref", help="test-review: review the protected-test changes on this branch/commit")
     s = sub.add_parser("gate"); s.add_argument("task")
     sub.add_parser("add-tasks")
     s = sub.add_parser("journeys"); s.add_argument("--ready", action="store_true"); s.add_argument("--json", action="store_true")
@@ -2644,7 +3567,12 @@ def main():
     s = sub.add_parser("milestone-check"); s.add_argument("milestone")
     s = sub.add_parser("resolve"); s.add_argument("task"); s.add_argument("action", choices=["retry", "drop", "merged"]); s.add_argument("--note", default="")
     s = sub.add_parser("amend-test"); s.add_argument("target"); s.add_argument("--reason", required=True)
+    s.add_argument("--ref", help="apply the reviewed protected-test changes from this branch/commit")
     s = sub.add_parser("release"); s.add_argument("--dry-run", action="store_true")
+    sub.add_parser("summary", help="write HANDOFF.md from recorded state now (no checks, no commit)")
+    s = sub.add_parser("needs-human", help="list, or add, steps only the human can do")
+    s.add_argument("action", nargs="?", default="list", choices=["list", "add"]); s.add_argument("text", nargs="*")
+    s.add_argument("--why", default="")
     s = sub.add_parser("trace"); s.add_argument("--json", action="store_true")
     s = sub.add_parser("decide"); s.add_argument("question"); s.add_argument("--chose", required=True); s.add_argument("--reason", default="")
     s = sub.add_parser("boot"); s.add_argument("action", nargs="?", default="start", choices=["start", "stop"])
@@ -2654,6 +3582,19 @@ def main():
     s = sub.add_parser("bench-score"); s.add_argument("--label", default="")
     s = sub.add_parser("bench-setup"); s.add_argument("bench"); s.add_argument("label")
     s.add_argument("--stack", default=DEFAULTS["default_stack"]); s.add_argument("--dir"); s.add_argument("--budget", type=int)
+    s = sub.add_parser("feature", help="feature mode: build one feature on its own branch in a shared repo")
+    s.add_argument("action", choices=["start", "list", "status", "sync", "hotspots", "finish", "remove"])
+    s.add_argument("slug", nargs="?"); s.add_argument("--brief", help="start: the feature brief / PRD file")
+    s.add_argument("--base", help="start: branch to build on and keep up with (default: the current branch)")
+    s.add_argument("--deliver", choices=["branch", "merge", "pr"], help="branch (default): leave it ready; merge: "
+                   "fast-forward the base at the end; pr: push the branch and open a pull request")
+    s.add_argument("--budget", type=int); s.add_argument("--lane", choices=["S", "M", "L"])
+    s.add_argument("--stack-file"); s.add_argument("--autopilot", action="store_true",
+                                                  help="start: decide every checkpoint with the recommended option")
+    s.add_argument("--days", type=int, default=14); s.add_argument("--release", action="store_true")
+    s.add_argument("--force", action="store_true"); s.add_argument("--delete-branch", action="store_true")
+    s = sub.add_parser("task-worktree", help="create or return a task's worktree on the run's branch")
+    s.add_argument("task")
     s = sub.add_parser("hook"); s.add_argument("name")
     a = ap.parse_args()
     fn = {"new": cmd_new, "adopt": cmd_adopt, "next": cmd_next, "stage": cmd_stage, "validate-plan": cmd_validate_plan,
@@ -2661,8 +3602,8 @@ def main():
           "handoff": cmd_handoff, "record": cmd_record, "gate": cmd_gate, "add-tasks": cmd_add_tasks,
           "journeys": cmd_journeys, "milestone-close": cmd_milestone_close, "milestone-accept": cmd_milestone_accept, "clean-dbs": cmd_clean_dbs, "cost": cmd_cost, "brand": cmd_brand, "flaky": cmd_flaky, "ready": cmd_ready, "qa-mark": cmd_qa_mark, "budget": cmd_budget,
           "status": cmd_status, "log": cmd_log, "event": cmd_event, "task": cmd_task, "lane": cmd_lane, "check-spec": cmd_check_spec,
-          "milestone-check": cmd_milestone_check, "resolve": cmd_resolve, "amend-test": cmd_amend_test, "boot": cmd_boot, "release": cmd_release, "trace": cmd_trace, "decide": cmd_decide, "roster": cmd_roster, "bench-score": cmd_bench_score, "bench-setup": cmd_bench_setup,
-          "hook": cmd_hook}[a.cmd]
+          "milestone-check": cmd_milestone_check, "resolve": cmd_resolve, "amend-test": cmd_amend_test, "boot": cmd_boot, "release": cmd_release, "summary": cmd_summary, "needs-human": cmd_needs_human, "trace": cmd_trace, "decide": cmd_decide, "roster": cmd_roster, "bench-score": cmd_bench_score, "bench-setup": cmd_bench_setup,
+          "feature": cmd_feature, "task-worktree": cmd_task_worktree, "hook": cmd_hook}[a.cmd]
     fn(a)
 
 

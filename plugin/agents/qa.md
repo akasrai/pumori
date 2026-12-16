@@ -61,6 +61,9 @@ For mode `journey`, return `{"journey": "<id>", "log": "<path>", "completed_goal
 Finally `./init.sh stop` if you started the app.
 
 ## Scope and speed
+- **Feature runs** (the prompt says "feature QA"): test this feature's REQs, then the spec's "Existing behaviour to keep"
+  list as a short regression pass. Problems in parts of the product this feature did not touch go in `notes` under
+  "out of scope", not in `bugs`: other people own that code.
 - The orchestrator gives you `criteria` (REQs whose tasks are all built) and `deferred` (REQs still being
   built by pending tasks). **Deferred REQs are not failures**; don't test or report them.
 - The app is started by `pumori boot` (a production build when the stack has one). Don't report dev-only

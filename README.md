@@ -155,6 +155,29 @@ Recommended:
 
 Existing codebase: open a session in the repo and run `/pumori:onboard`, then `/pumori:factory` or `/pumori:change`.
 
+### One feature in a shared repository: `/pumori:feature`
+
+For a repo other people keep changing while Pumori works, build one feature at a time, unattended:
+
+```
+/pumori:feature "Daily quests: …" base develop deliver pr
+```
+
+- **Isolated.** The feature gets its own branch (`pumori/<name>`), its own worktree (`.claude/worktrees/pumori-<name>`),
+  its own state (`.pumori/features/<name>/`), and its own ports and dev DB. Your checkout and the base branch are never
+  touched; a hook keeps the role agents out of every other checkout. Several features can run at once.
+- **Kept current.** Every ~10 minutes the run merges the base's new commits into the feature branch. Clean merges that
+  keep the checks green land at once; a conflict, or a merge that breaks the checks, becomes one `SYNC-n` task whose
+  worktree starts with the merge in progress.
+- **Planned around other people.** `pumori feature hotspots` lists files the base changed recently, files unmerged
+  branches change, and files other feature runs plan to touch. The Architect keeps edits there small and additive, in a
+  late wire-up task, and `validate-plan` flags overlaps.
+- **Delivered.** `pumori feature finish` syncs once more, runs the full `./verify`, writes the HANDOFF and then leaves the
+  branch ready (`deliver branch`, the default), fast-forwards the base (`merge`), or pushes and opens a pull request
+  (`pr`). Delivery is chosen when the run starts, so nothing waits for you at the end.
+
+The repo needs a `.pumori/stack.json` (run `/pumori:onboard` once, or the feature run onboards itself on its branch).
+
 ## Look and brands
 
 Every product follows one design guide (`docs/design.md` in the stack template): sharp and quiet, Vercel-style layouts,

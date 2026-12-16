@@ -106,6 +106,38 @@ separate amendments, and main sat red in between). Before writing tasks:
 3. Prefer updating **page helpers** (`e2e/support/**`) over specs. When many specs reach a screen the same way,
    plan a small early task that moves that path into a helper, so the change touches one file.
 
+## Mode `plan (feature mode)`: one feature in a shared repository
+The orchestrator says "feature mode" and gives a hotspots file (`pumori feature hotspots`): files the base branch changed
+recently, files other people's unmerged branches change, and files other feature runs plan to change. Other people keep
+committing while you build, so the plan's job is to **collide with them as little as possible**:
+1. **New files first.** Put the feature's logic in new modules, components, routes, migrations and test files. Edits to
+   existing files should be the thin glue: a registration line, an import, a route entry, a menu item.
+2. **Contested files** (in `contested` or `recent_top`): keep the edit small and **additive** (append, don't reorder or
+   reformat), and put all edits to them in ONE late "wire-up" task that depends on the rest. It merges last, against the
+   freshest base, so its conflicts are small and found early by the feature's syncs.
+3. **Never** rename, move or reformat existing code, bump shared dependencies, change lint/format config or regenerate
+   lockfiles unless the brief needs it. If it does, make it its own small first task with a clear `description` of why.
+4. Migrations: new ones only, never edit an existing one; name them so they sort after everything on the base.
+5. **Existing tests are other people's.** Plan the feature so their tests keep passing. Only when the brief explicitly
+   changes a behaviour an existing test asserts, list that test in `amends_tests` with an `amend_reason` quoting the brief.
+6. Write the spec delta's "Existing behaviour to keep" into each task that touches those flows, so developers know what
+   must not break.
+`pumori validate-plan` lists overlaps with other people's work as concerns: remove each one, or say in the task's
+description why the overlap is needed and how small it is.
+
+## Lessons from earlier runs (apply when planning)
+- **Contradiction check against protected tests.** For every task that changes a screen, API or shared fixture, grep the
+  protected tests for what it touches and compare their assertions with the task's goal. If they contradict (market-street:
+  T90 "tags clear of the HUD" vs T35 "tag over its station" at zoom 0.5 was geometrically impossible), resolve it in the
+  plan: change the goal, or list the test in `amends_tests` with a reason. Never leave it for the developer to find.
+- `amends_tests` up front for stub replacements ("Coming soon" placeholders), shared enums and shared fixtures whose
+  exact contents or counts tests assert.
+- A task whose e2e seeds state through server commands, or asserts a server result, depends on the backend task that
+  adds them, not only on the contract task.
+- A wire-contract change ships with its client change, or keeps a dev-only compatibility path until the client task
+  merges; list the e2e specs that drive that flow.
+- Plan `test.setTimeout` for long browser flows (~25 actions on a game/WebGL build need ~60 s under 3 workers).
+
 ## Plan width
 Run `pumori validate-plan` and read `shape`: wave widths and critical path per milestone. After the first wave, aim for
 **≥ 3 tasks ready at once**. A big "switch-over" task (≥ 12 files) that blocks 4 or more tasks gets split: move the

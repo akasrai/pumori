@@ -524,3 +524,59 @@ Tested on a scratch project:
 - both workflow scripts parse.
 
 Not yet run end to end with agents.
+
+## Market Street run (2026-12-07 → 12-09, Pumori 0.8.1): issues
+
+A Godot mobile game plus a Fastify API, lane L, autopilot, 92 tasks, 48 h, 715 subagents, 158.9M units. Full report:
+`market-street-game/pumori-improvement-report.md`. The product worked, but the factory got stuck on its own machinery more
+than on the code. Issues in order of cost:
+
+| # | Issue | What it cost | Status in 0.9.0 |
+|---|---|---|---|
+| 37 | **The gate dropped merged work.** A failing gate ran `git reset --hard` on main; with merges racing (and a hand-written merge script running beside the gates) it wiped other tasks' merges: T40, T82, T84 vanished and were cherry-picked back. Task branches cut from those merges carried another task's code | Most of M4–M6 and CR-3 merged by hand | **Fixed:** the gate merges and verifies in the clean verify worktree and only fast-forwards the run's branch on success, so there is nothing to reset. A branch carrying other tasks' merges fails at `stale-branch` |
+| 38 | **Related tests pulled in other tasks' red tests.** `vitest related` on a shared module ran the committed red tests of approved but unmerged tasks, so parallel backend tasks failed each other and tripped the circuit breaker | 111 gate failures in all (most of them this, test-guard or load) | **Fixed** in the template's `./verify` (`--exclude` from `PUMORI_SKIP_TESTS`, also in `related` mode). Onboarded repos with their own `./verify` must do the same (the onboarder is told) |
+| 39 | **Checks failed on machine load, not bugs.** Load 30–58 (other sessions, software WebGL at 855% CPU); 14 browser-check failures and 17 reopens, of which 2 were real; every reopen paused merges for 15–90 min | ~8–10 h of machine time, most of the last 11 h | **Fixed:** the gate and the milestone check re-run a failure once the machine is quiet; a pass is recorded as a load flake with the load average and blocks nothing; only a repeat failure reopens a task |
+| 40 | **Protected-test amendments couldn't be completed.** `record test-review` only accepted uncommitted edits in the main checkout (everyone works in worktrees), the target id was ambiguous (T90 or T35), and the retry was refused by the permission system | T90/T35 redesigned around the process | **Fixed:** `record test-review <task> --ref <branch>` and `amend-test <task> --ref <branch>`: the task that needs the change is the target, the CLI records the tests' owners and checks the files out of the branch itself |
+| 41 | **Contradictory goals found only by developers** (T90 "clear of the HUD" vs T35 "over its station") | rounds + a redesign | **Prompt:** Architect's plan-time contradiction check against protected tests |
+| 42 | **`tasks.json` rewritten from stale copies** by parallel pumori processes: the CR-3 plan lost its docs and 7 tasks | a re-plan | **Fixed:** `add-tasks` reads, writes and commits under the run lock |
+| 43 | **Orchestrator glue the factory should own:** a 18 KB task JSON pasted into each workflow call, a custom `build-fast.js`, a manual merge script, screenshot scripts | orchestrator time and context | **Partly fixed:** build-wave reads its own wave (`pumori ready`) when `wave` is left out; the merge script is no longer needed (#37). Still open: `pumori shots`, `./verify --suite` |
+| 44 | **Judges scored the whole game, not the milestone:** 10 of 11 journeys failed in M2 cycle 2 mostly on later milestones' features or opinions; 11–22 repeated problems per journey | final score 3/13 understated the product | **Prompt:** judges grade only the REQs in scope, tag problems `bug/opinion/by-design/later`, and put the rest in `out_of_scope`. Still open: dedupe across judges in the CLI |
+| 45 | **QA retests re-ran everything** (86 min, 2.1M tokens per pass) | ~4 QA passes | Open: `qa-milestone` should pass only changed journeys in fix cycles |
+| 46 | **Stopping early left no handoff**, and permission-blocked steps were retried by agents | no HANDOFF.md for the run | **Fixed:** `pumori summary` (also at every milestone close) and `pumori needs-human add`, listed under "Needs you" |
+| 47 | **Lessons stayed in one run's lessons.md** (25 rules, the run's best artefact) | repeat mistakes across runs | **Prompt:** the general ones moved into the Test Designer and Architect prompts |
+| 48 | **Cost:** cache reads were ~90% of volume (every agent re-reads AGENTS.md, spec, lessons) | 694M cache-read tokens | Open: smaller per-task context packs |
+
+After the run, the bakery rebuild was done without Pumori: several hand-run Claude sessions in their own worktrees,
+merged into an integration branch (`claude/bakery-loop`) by the owner. Pumori couldn't take part because it assumed it
+owns `main`, the main checkout and the whole repo. That is what feature mode fixes.
+
+## 0.9.0 (2026-12-16): feature mode, and the Market Street fixes
+
+**Feature mode** (`/pumori:feature`, `pumori feature …`): build one complete feature in an existing repository that
+other people (or other feature runs) change at the same time, without human intervention.
+- Own branch `pumori/<slug>`, own worktree, own state dir `.pumori/features/<slug>/` (runtime state git-excluded via
+  `.git/info/exclude`, so no tracked file of the repo changes), own ports and dev DB in its own `.env`. The registry is
+  in the git common dir. Any pumori command finds its run from the home, a task branch, a nested worktree or
+  `PUMORI_FEATURE`.
+- Task worktrees come from `pumori task-worktree`, cut from the feature branch.
+- `pumori next` syncs with the base every 10 min (local base and `origin/<base>`). Clean merges with green checks land
+  at once, and teammates' new tests join the baseline; a conflict or a broken check becomes a `SYNC-n` task whose
+  worktree starts mid-merge. Files identical to the base are never blamed on a task by the test guard.
+- `pumori feature hotspots` (recent base churn, unmerged branches, other features' claimed files). `validate-plan`
+  reports overlaps and records this run's claims; the Architect's feature-mode rules keep shared-file edits small,
+  additive and late.
+- `pumori feature finish`: final sync, full verify on the synced branch (load-aware retry), HANDOFF in the feature dir,
+  delivery `branch` | `merge` (fast-forward only, through the base's clean checkout if it has one) | `pr` (push + `gh pr
+  create`), cleanup of task worktrees. `pumori feature list | status | sync | remove`.
+- Hook: while a feature runs, Pumori role agents may write only inside that feature's checkout (and the human's own
+  session is never fenced).
+
+Tested end to end on a scratch repo with a tiny stack (CLI only, no agents): start → plan → red check → task worktree →
+gate; a teammate commit (clean sync, their test joined the baseline); a conflicting teammate commit (SYNC-1 with the merge
+in progress, resolved, gated); a regressing task (gate failed, feature branch untouched); finish with `merge` while the
+human had uncommitted edits in their checkout (fast-forwarded, edits kept); two more features at once (overlap with an
+unmerged teammate branch and with the other feature's claims reported); `--ref` test amendment; the hook fence; and
+whole-project mode on `main` still gating as before.
+
+Not yet exercised with real agents: a full `/pumori:feature` run with build-wave, QA and judges. Do that first on a
+small brief (for example in this game repo against `claude/bakery-loop`) before relying on it.

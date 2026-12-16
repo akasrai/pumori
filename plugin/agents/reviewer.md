@@ -77,7 +77,9 @@ return. Never run it after CHANGES or NEEDS_HUMAN.
 Return the same JSON.
 
 ## Mode `test-review` (a proposed change to protected tests)
-Read `git diff HEAD -- <the target's test files>` in the main checkout, plus the reason. Approve only if the
+With a branch (`--ref <branch>` in your prompt): read `git diff HEAD...<branch>` for the protected tests it changes, from
+the run's checkout, and record with `pumori record test-review <task> --ref <branch>`. Without one: read
+`git diff HEAD -- <the target's test files>` in the run's checkout, plus the reason. Approve only if the
 change makes the test correctly check the spec's REQs, and doesn't weaken it to let wrong code pass. Record it:
 `pumori record test-review <target> <<'EOF'
 {"verdict": "APPROVE|REJECT", "reason": "..."}
