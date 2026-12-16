@@ -12,7 +12,9 @@ tokens, and is the ONLY thing allowed to mark work as passing.
   pumori validate-plan [--json]               # readiness gate for .pumori/tasks.json
   pumori commit-docs -m MSG                   # commit spec/plan docs on main
   pumori commit-tests <milestone>             # red-check + commit + protect task tests
-  pumori start-task <task>                    # (developer, in its worktree) register a round
+  pumori start-task <task>                    # (developer) register a round; from the main checkout it makes or
+                                              # reuses the task's worktree (.pumori/runtime/wt/<task>, from local main)
+  pumori task-verify <task> [files...|--quick] # (developer) run the task's checks in its worktree, no cd needed
   pumori handoff <task>   < json              # (developer) record handoff; CLI runs verify
   pumori record review <task> < json          # (reviewer) verdict, pinned to branch head sha
   pumori record qa <milestone> < json         # (QA) milestone report
@@ -49,7 +51,7 @@ tokens, and is the ONLY thing allowed to mark work as passing.
   pumori needs-human [add "<what>" --why W]   # steps only the human can do; listed in HANDOFF.md
   pumori record test-review <task> --ref B    # review protected-test changes committed on branch/commit B
   pumori amend-test <task> --ref B --reason R # apply those reviewed changes (CLI checks them out of B and commits)
-  pumori task-worktree <task>                 # create/return the task's worktree on the run's branch
+  pumori task-worktree <task>                 # create/return the task's worktree without starting a round
 
 Feature mode (one feature in a shared, existing repo; never touches the base branch or anyone's checkout):
   pumori feature start <name> --brief FILE [--base B] [--deliver branch|merge|pr] [--autopilot] [--lane S|M|L]
@@ -854,8 +856,6 @@ def cmd_next(a):
             t["review_model"] = review_model(t, t["area"])
             t["needs_tests"] = not ts.get("tests_committed")
             t["tests_prewritten"] = False
-            if feat:
-                t["worktree_mode"] = "cli"
             wave.append(t)
         return out({"action": "build", "milestone": stragglers[0]["milestone"], "wave": wave, "prewrite": [],
                     "deferred": [], "round_cap": int(cfg["max_rounds"]), "base_branch": home_branch(root),
@@ -909,8 +909,6 @@ def cmd_next(a):
                 t["needs_tests"] = not ts.get("tests_committed")
                 t["tests_prewritten"] = t["needs_tests"] and bool(t.get("test_files")) and all(
                     (root / f).exists() or (prewrite_dir(root, t["id"]) / f).exists() for f in t["test_files"])
-                if feat:
-                    t["worktree_mode"] = "cli"
                 wave.append(t)
             # tests for the next wave are written while this wave builds (e.g. while the contract builds)
             building = {t["id"] for t in wave}
@@ -1024,8 +1022,6 @@ def wave_item(root, st, t):
     t["review_model"] = review_model(t, t["area"])
     t["needs_tests"] = not ts.get("tests_committed")
     t["tests_prewritten"] = False
-    if feature_of(root):
-        t["worktree_mode"] = "cli"
     return t
 
 
@@ -1389,24 +1385,107 @@ def baseline_tests(root):
     return [f for f in base if f not in task_files]
 
 
+TASK_WT = ".pumori/runtime/wt"  # Pumori-made task worktrees (ignored, outside the app's .claude/worktrees)
+
+
+def task_wt_dir(root):
+    """<pdir>/runtime/wt: .pumori/runtime/wt for a project; the feature's own (git-excluded) runtime in a feature run."""
+    return pdir(root) / "runtime" / "wt"
+
+
+def task_branch(root, tid):
+    f = feature_of(root)
+    return f"{f['branch']}--{tid}" if f else f"pumori/{tid}"
+
+
+def is_pumori_wt(root, path):
+    return bool(path) and str(pathlib.Path(path)).startswith(str(task_wt_dir(root)) + os.sep)
+
+
+def is_worktree(path):
+    p = pathlib.Path(path)
+    return (p / ".git").exists() and git(["rev-parse", "--show-toplevel"], str(p)).stdout.strip() == str(p.resolve())
+
+
+def task_worktree(root, tid, ts, info=None):
+    """The task's own worktree, made by Pumori from the run's LOCAL branch (main, or the feature branch in a feature
+    run; so unpushed plan, docs and protected tests are in it). Fix rounds reuse it. The app's isolation worktrees
+    branch from origin and live under .claude/worktrees, where the app refuses writes from other sessions (first
+    real project, CR-17). A task reopened from scratch (rounds 0) gets a fresh branch. A SYNC task's worktree
+    starts with the base merge in progress, conflict markers in place. `info` (a dict) gets reused/merging/conflicts."""
+    info = {} if info is None else info
+    wt = task_wt_dir(root) / tid
+    branch = task_branch(root, tid)
+    if is_worktree(wt):
+        info["reused"] = True
+        return wt, git(["rev-parse", "--abbrev-ref", "HEAD"], wt).stdout.strip() or branch
+    git(["worktree", "prune"], root)
+    if wt.exists():
+        shutil.rmtree(wt, ignore_errors=True)
+    wt.parent.mkdir(parents=True, exist_ok=True)
+    has_branch = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
+    if has_branch and ts.get("rounds", 0) == 0 and feature_of(root):  # feature task restarted from scratch
+        git(["branch", "-D", branch], root)
+        has_branch = False
+    args = ["worktree", "add", str(wt), branch] if has_branch else ["worktree", "add", "-b", branch, str(wt), home_branch(root)]
+    r = git(args, root)
+    if r.returncode != 0:
+        die(f"could not create the task worktree {wt}: {(r.stdout + r.stderr).strip()[-600:]}")
+    copy_env(root, wt)
+    info["reused"] = has_branch
+    t = all_tasks(root).get(tid) or {}
+    if t.get("sync") and not has_branch:
+        f = feature_of(root)
+        for ref in [x for x in t["sync"]["refs"] if not is_ancestor(root, x, branch)]:
+            m = git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "merge", "--no-ff", "-q",
+                     "-m", f"sync: merge {ref} into {f['branch'] if f else 'main'}", ref], wt)
+            if m.returncode != 0:
+                info["merging"] = ref
+                info["conflicts"] = git(["diff", "--name-only", "--diff-filter=U"], wt).stdout.split()
+                break
+    return wt, branch
+
+
+def task_dir(root, tid):
+    """Where a task's work happens: the cwd when it is a task worktree, else the worktree recorded for the task."""
+    here = checkout_root()
+    if here != root:
+        return here
+    wt = (state(root)["tasks"].get(tid) or {}).get("worktree")
+    if not wt or not pathlib.Path(wt).exists():
+        die(f"{tid} has no worktree yet: run `pumori start-task {tid}` first")
+    return pathlib.Path(wt)
+
+
 def cmd_start_task(a):
     root = repo_root()
     here = checkout_root()
-    if here == root:
-        die("start-task must run inside the task's git worktree, not the main checkout")
     tasks = all_tasks(root)
     if a.task not in tasks:
         die(f"unknown task {a.task}")
-    branch = git(["rev-parse", "--abbrev-ref", "HEAD"], here).stdout.strip()
     with Locked(root):
         st = state(root)
         ts = st["tasks"].setdefault(a.task, {"status": "todo", "rounds": 0, "history": []})
         if ts.get("status") == "passed":
             die(f"{a.task} already passed")
+        info = {}
+        if here == root:  # run from the run's checkout: Pumori makes (or reuses) the task's worktree
+            if git(["rev-parse", "--abbrev-ref", "HEAD"], root).stdout.strip() != home_branch(root):
+                die(f"the run's checkout is not on branch {home_branch(root)}; the orchestrator must fix that first")
+            here, branch = task_worktree(root, a.task, ts, info)
+        else:  # a desk session already in its own worktree
+            branch = git(["rev-parse", "--abbrev-ref", "HEAD"], here).stdout.strip()
         cap = int(run_cfg(root)["max_rounds"])
         if ts.get("rounds", 0) >= cap + 2:
             die(f"{a.task} exceeded its round cap ({cap}); the conductor must decide before more rounds")
-        ts["rounds"] = ts.get("rounds", 0) + 1
+        # a round that ended before any commit or handoff (refused by a guard, agent died) doesn't count
+        unused = (ts.get("status") == "in_progress" and ts.get("rounds", 0) > 0 and ts.get("worktree") == str(here)
+                  and not ts.get("round_used") and not git(["rev-list", f"{home_branch(root)}..HEAD"], here).stdout.strip())
+        if unused:
+            log(root, f"{a.task} round {ts['rounds']} reused: the last one left no commit", "developer")
+        else:
+            ts["rounds"] = ts.get("rounds", 0) + 1
+        ts["round_used"] = False
         ts.update({"status": "in_progress", "worktree": str(here), "branch": branch, "updated": now()})
         save_state(root, st)
     t = tasks[a.task]
@@ -1414,19 +1493,38 @@ def cmd_start_task(a):
     print(json.dumps({"ok": True, "task": a.task, "round": ts["rounds"], "round_cap": cap, "branch": branch,
                       "worktree": str(here), "test_files": t["test_files"], "owned_files": t["files"],
                       "design": ["docs/architecture.md"] + ([t["feature_doc"]] if t.get("feature_doc") else []),
-                      "verify": stack_cfg(root)["commands"]["verify_tests"].replace(
-                          "{files}", " ".join(t["test_files"]))}, indent=2))
+                      "edit_paths": f"absolute paths under {here}/",
+                      "git": f"git -C {here} <command>",
+                      "verify": f"pumori task-verify {a.task}",
+                      "verify_quick": f"pumori task-verify {a.task} --quick",
+                      "verify_some": f"pumori task-verify {a.task} <file>...",
+                      **({"sync_merging": info["merging"], "conflicts": info.get("conflicts", [])} if info.get("merging") else {}),
+                      **({"run_from": str(root)} if feature_of(root) else {})}, indent=2))
+
+
+def cmd_task_verify(a):
+    """Run the task's checks inside its worktree from anywhere (no cd): its tests, the given files, or --quick."""
+    root = repo_root()
+    t = all_tasks(root).get(a.task) or die(f"unknown task {a.task}")
+    wt = task_dir(root, a.task)
+    if a.quick:
+        r = run_stack(root, "verify_quick", wt)
+    else:
+        r = run_stack(root, "verify_tests", wt, a.files or runnable(root, t["test_files"]) or t["test_files"])
+    print(r["output"])
+    print(json.dumps({"ok": r["ok"], "seconds": r["seconds"], "worktree": str(wt)}))
+    sys.exit(0 if r["ok"] else 1)
 
 
 def cmd_handoff(a):
     root = repo_root()
-    here = checkout_root()
+    here = task_dir(root, a.task)
     data = read_stdin_json()
     tasks = all_tasks(root)
     t = tasks.get(a.task) or die(f"unknown task {a.task}")
     dirty = git(["status", "--porcelain"], here).stdout.strip()
     if dirty:
-        die("worktree has uncommitted changes; commit your work first (git add -A && git commit)")
+        die(f"worktree has uncommitted changes; commit your work first (git -C {here} add -A && git -C {here} commit -m ...)")
     head = git(["rev-parse", "HEAD"], here).stdout.strip()
     files = runnable(root, t["test_files"])
     if not lane_of(root)[1].get("e2e_at_gate"):
@@ -1440,6 +1538,7 @@ def cmd_handoff(a):
         rnd = ts.get("rounds", 1)
         save_json(rt(root) / "verdicts" / f"{a.task}-handoff-r{rnd}.json", rec)
         ts["handoff_sha"] = head
+        ts["round_used"] = True
         ts["handoff_ok"] = r["ok"]
         save_state(root, st)
     log(root, f"{a.task} handoff r{rnd}: verify {'PASS' if r['ok'] else 'FAIL'}", "developer")
@@ -1503,7 +1602,10 @@ def cmd_record(a):
                 ts["status"] = "todo"
                 ts["instruction"] = data.get("instruction") or data.get("why", "")
                 if act == "revert":
-                    ts.pop("worktree", None)  # replan/simplify keep the branch so finished work can be reused
+                    old = ts.pop("worktree", None)  # replan/simplify keep the branch so finished work can be reused
+                    if is_pumori_wt(root, old):  # a fresh start from main: drop the task's worktree and branch
+                        git(["worktree", "remove", "--force", old], root)
+                        git(["branch", "-D", ts.get("branch") or f"pumori/{ident}"], root)
         elif kind == "test-review":
             files, diff, ref_sha = amend_diff(root, ident, getattr(a, "ref", None))
             v = str(data.get("verdict", "")).upper()
@@ -1813,7 +1915,7 @@ def cmd_gate(a):
                    "scope_warnings": scope[:20]})
         save_state(root, st)
     wt = ts.get("worktree") or ""
-    if "/.claude/worktrees/" in wt and pathlib.Path(wt).exists():  # workflow-made worktree: ours to clean
+    if ("/.claude/worktrees/" in wt or is_pumori_wt(root, wt)) and pathlib.Path(wt).exists():  # ours to clean
         git(["worktree", "remove", "--force", wt], root)
         git(["branch", "-D", branch], root)
         sweep_dbs(root)  # the removed checkout's test DBs
@@ -3076,42 +3178,17 @@ def refresh_baseline(root):
 
 
 def cmd_task_worktree(a):
-    """Create (or return) a task's worktree, branched from the run's branch. In feature mode every task branches
-    from the FEATURE branch, never from main or the human's checkout. A SYNC task's worktree starts with the base
-    merge in progress, conflict markers in place."""
+    """Create (or return) a task's worktree without starting a round (start-task does both). Same place and branch
+    as start-task: from the run's branch, never from main or the human's checkout in a feature run."""
     root = repo_root()
-    t = all_tasks(root).get(a.task) or die(f"unknown task {a.task}", as_json=True)
-    f = feature_of(root)
-    branch = (f["branch"] + "--" + a.task) if f else f"pumori-{a.task.lower()}"
-    wt = root / ".claude" / "worktrees" / a.task
+    if a.task not in all_tasks(root):
+        die(f"unknown task {a.task}", as_json=True)
     with Locked(root):
         st = state(root)
         ts = st["tasks"].setdefault(a.task, {"status": "todo", "rounds": 0, "history": []})
-        if (wt / ".git").exists():
-            print(json.dumps({"ok": True, "worktree": str(wt), "branch": branch, "reused": True}))
-            return
-        git(["worktree", "prune"], root)
-        exists = git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], root).returncode == 0
-        if exists and ts.get("rounds", 0) == 0:  # reopened or retried from scratch: a fresh branch
-            git(["branch", "-D", branch], root)
-            exists = False
-        wt.parent.mkdir(parents=True, exist_ok=True)
-        r = git(["worktree", "add", "-q", str(wt), branch] if exists else
-                ["worktree", "add", "-q", "-b", branch, str(wt), home_branch(root)], root)
-        if r.returncode != 0:
-            die(f"could not create worktree: {r.stderr.strip()}", as_json=True)
-        copy_env(root, wt)
-        res = {"ok": True, "worktree": str(wt), "branch": branch, "reused": exists}
-        if t.get("sync") and not exists:
-            refs = [x for x in t["sync"]["refs"] if not is_ancestor(root, x, branch)]
-            for ref in refs:
-                m = git(["-c", "user.name=Pumori", "-c", "user.email=pumori@localhost", "merge", "--no-ff", "-q",
-                         "-m", f"sync: merge {ref} into {f['branch'] if f else 'main'}", ref], wt)
-                if m.returncode != 0:
-                    res["merging"] = ref
-                    res["conflicts"] = git(["diff", "--name-only", "--diff-filter=U"], wt).stdout.split()
-                    break
-    print(json.dumps(res, indent=2))
+        info = {}
+        wt, branch = task_worktree(root, a.task, ts, info)
+    print(json.dumps({"ok": True, "worktree": str(wt), "branch": branch, **info}, indent=2))
 
 
 def hotspots(root, days=14):
@@ -3259,8 +3336,9 @@ def feature_finish(a):
         res.update({"delivered": True, "how": f"branch {f['branch']} is ready: review HANDOFF, then merge it into "
                                               f"{f['base']} (git merge --no-ff {f['branch']})"})
     # tidy up: task and verify worktrees go, the home stays for the human to look at
-    for wt in sorted((root / ".claude" / "worktrees").glob("*")) if (root / ".claude" / "worktrees").exists() else []:
-        git(["worktree", "remove", "--force", str(wt)], root)
+    for d in (root / ".claude" / "worktrees", task_wt_dir(root)):
+        for wt in sorted(d.glob("*")) if d.exists() else []:
+            git(["worktree", "remove", "--force", str(wt)], root)
     for br in git(["for-each-ref", "--format=%(refname:short)", f"refs/heads/{f['branch']}--*"], root).stdout.split():
         if is_ancestor(root, br, tip):
             git(["branch", "-D", br], root)
@@ -3288,9 +3366,9 @@ def feature_remove(a):
     home = pathlib.Path(f["home"])
     main = main_checkout(common)
     if home.exists():
-        nested = home / ".claude" / "worktrees"
-        for wt in sorted(nested.glob("*")) if nested.exists() else []:
-            git(["worktree", "remove", "--force", str(wt)], main)
+        for nested in (home / ".claude" / "worktrees", home / ".pumori" / "features" / a.slug / "runtime" / "wt"):
+            for wt in sorted(nested.glob("*")) if nested.exists() else []:
+                git(["worktree", "remove", "--force", str(wt)], main)
         dirty = git(["status", "--porcelain", "--untracked-files=no"], home).stdout.strip()
         if dirty and not a.force:
             die(f"{home} has uncommitted changes; commit them or pass --force")
@@ -3405,12 +3483,13 @@ def hook_pretool(data):
             deny("agents never push; the human owns remotes")
         if SYSTEM_CMDS.search(cmd):
             deny("starting apps/services or changing system or Postgres config is the human's call; report what is needed")
-        if agent in DEV_ROLES and re.search(
-                r"\bgit\s+(merge|rebase\s+-i|reset\s+--hard\s+main|checkout\s+main|switch\s+main|branch\s+-[dD])\b", cmd):
+        if agent in DEV_ROLES and re.search(  # `git merge` but not `git merge-base` (read-only); `git -C <dir>` too
+                r"\bgit\s+(?:-C\s+\S+\s+)*(merge(?![\w-])|rebase\s+-i\b|reset\s+--hard\s+main\b|checkout\s+main\b|"
+                r"switch\s+main\b|branch\s+-[dD]\b)", cmd):
             deny("developers commit on their task branch only; `pumori gate` does merges")
         if agent in DEV_ROLES and re.search(r"\bpumori\s+(gate|record|add-tasks|commit-tests|milestone-close|stage)\b", cmd):
-            deny("developers may only run `pumori start-task` and `pumori handoff`")
-        if agent in ("pumori:reviewer", "pumori:judge") and re.search(r"\bgit\s+(commit|merge|reset|checkout\s+-b)\b|\brm\s+-", cmd):
+            deny("developers may only run `pumori start-task`, `pumori task-verify` and `pumori handoff`")
+        if agent in ("pumori:reviewer", "pumori:judge") and re.search(r"\bgit\s+(?:-C\s+\S+\s+)*(commit|merge(?![\w-])|reset|checkout\s+-b)\b|\brm\s+-", cmd):
             deny("reviewers and judges are read-only")
     # 3. role-based write rules
     if tool in WRITE_TOOLS and target:
@@ -3490,6 +3569,15 @@ def hook_subagent_stop(data):
     here = str(checkout_root(cwd))
     st = state(root)
     task = next((tid for tid, s in st["tasks"].items() if s.get("worktree") == here and s.get("status") == "in_progress"), None)
+    if not task and here == str(root):  # a developer working in a Pumori-made worktree from the main checkout
+        tp = data.get("agent_transcript_path") or ""
+        try:
+            started = re.findall(r"pumori start-task ([A-Za-z0-9_.-]+)", pathlib.Path(tp).read_text(errors="ignore")) if tp else []
+        except OSError:
+            started = []
+        if started and (st["tasks"].get(started[-1]) or {}).get("status") == "in_progress":
+            task = started[-1]
+            here = st["tasks"][task].get("worktree") or here
     if not task:
         return
     ts = st["tasks"][task]
@@ -3503,7 +3591,7 @@ def hook_subagent_stop(data):
         return
     marker.write_text(str(n + 1))
     print(json.dumps({"decision": "block", "reason":
-                      f"[pumori] Before stopping: commit your work and run `pumori handoff {task}` with your "
+                      f"[pumori] Before stopping: commit your work (git -C <your worktree> ...) and run `pumori handoff {task}` with your "
                       "handoff JSON on stdin. It runs the task's tests; fix failures (or report them honestly "
                       "in not_done) and hand off again."}))
 
@@ -3540,6 +3628,7 @@ def main():
     s = sub.add_parser("commit-tests"); s.add_argument("milestone"); s.add_argument("--tasks")
     s = sub.add_parser("start-task"); s.add_argument("task")
     s = sub.add_parser("handoff"); s.add_argument("task")
+    s = sub.add_parser("task-verify"); s.add_argument("task"); s.add_argument("files", nargs="*"); s.add_argument("--quick", action="store_true")
     s = sub.add_parser("record"); s.add_argument("kind"); s.add_argument("ident")
     s.add_argument("--ref", help="test-review: review the protected-test changes on this branch/commit")
     s = sub.add_parser("gate"); s.add_argument("task")
@@ -3598,7 +3687,7 @@ def main():
     s = sub.add_parser("hook"); s.add_argument("name")
     a = ap.parse_args()
     fn = {"new": cmd_new, "adopt": cmd_adopt, "next": cmd_next, "stage": cmd_stage, "validate-plan": cmd_validate_plan,
-          "commit-docs": cmd_commit_docs, "commit-tests": cmd_commit_tests, "start-task": cmd_start_task,
+          "commit-docs": cmd_commit_docs, "commit-tests": cmd_commit_tests, "start-task": cmd_start_task, "task-verify": cmd_task_verify,
           "handoff": cmd_handoff, "record": cmd_record, "gate": cmd_gate, "add-tasks": cmd_add_tasks,
           "journeys": cmd_journeys, "milestone-close": cmd_milestone_close, "milestone-accept": cmd_milestone_accept, "clean-dbs": cmd_clean_dbs, "cost": cmd_cost, "brand": cmd_brand, "flaky": cmd_flaky, "ready": cmd_ready, "qa-mark": cmd_qa_mark, "budget": cmd_budget,
           "status": cmd_status, "log": cmd_log, "event": cmd_event, "task": cmd_task, "lane": cmd_lane, "check-spec": cmd_check_spec,

@@ -20,6 +20,7 @@ const CAP = args.round_cap || 3
 const HOME = args.home || ''
 // every pumori command runs from the run's checkout: in feature mode that is the feature's own worktree
 const C = cmd => (HOME ? `cd ${HOME} && ${cmd}` : cmd)
+const BASE = args.base_branch || 'main'  // the run's branch: main, or pumori/<slug> in a feature run
 if (!M) return { error: 'args.milestone is required', results: [] }
 const BAD = (args.wave || []).filter(t => typeof t !== 'object' || !t.id || !t.test_files)
 if (BAD.length) {
@@ -32,6 +33,7 @@ const DEV = {
     branch: { type: 'string' }, worktree: { type: 'string' }, tests_pass: { type: 'boolean' },
     did: { type: 'string' }, risks: { type: 'string' }, not_done: { type: 'string' },
     pushback: { type: 'array', items: { type: 'object' } },
+    denied: { type: 'string', description: 'set when a permission prompt, safety classifier or app guard refused a needed action: what was refused and why' },
   },
   required: ['branch', 'worktree', 'tests_pass', 'did'],
 }
@@ -40,12 +42,10 @@ const REVIEW = {
   properties: {
     verdict: { type: 'string', enum: ['APPROVE', 'CHANGES', 'NEEDS_HUMAN'] }, summary: { type: 'string' },
     findings: { type: 'array', items: { type: 'object' } }, pushback_rulings: { type: 'array', items: { type: 'object' } },
-    gate: { type: 'object', properties: { ok: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, output: { type: 'string' }, environment: { type: 'boolean' } } },
   },
   required: ['verdict', 'findings'],
 }
-const WT = { type: 'object', properties: { ok: { type: 'boolean' }, worktree: { type: 'string' }, branch: { type: 'string' }, conflicts: { type: 'array', items: { type: 'string' } } }, required: ['ok'] }
-const GATE = { type: 'object', properties: { ok: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, output: { type: 'string' }, environment: { type: 'boolean' } }, required: ['ok'] }
+const GATE = { type: 'object', properties: { ok: { type: 'boolean' }, stage: { type: 'string' }, why: { type: 'string' }, output: { type: 'string' }, environment: { type: 'boolean' }, denied: { type: 'boolean' } }, required: ['ok'] }
 const CONDUCT = {
   type: 'object',
   properties: { action: { type: 'string', enum: ['continue', 'simplify', 'revert', 'replan', 'escalate'] }, why: { type: 'string' }, instruction: { type: 'string' }, question_for_human: { type: ['string', 'null'] } },
@@ -76,13 +76,30 @@ async function testsFirst(t) {
   return { ok: false, why: feedback }
 }
 
-const devPrompt = (t, round, wt, feedback) => (round === 1 && !wt
-  ? `Implement task ${t.id} (milestone ${M}). You are in a fresh git worktree branched from main.\n`
-  : `${round === 1 ? 'Implement' : `Fix round ${round} for`} task ${t.id} (milestone ${M}). Work ONLY in this worktree: cd ${wt}\n` +
-    (t.sync ? `This is a SYNC task: the worktree has the base branch's merge in progress or done. Resolve it as the task says.\n` : '')) +
-  `Task JSON:\n${JSON.stringify(t, null, 2)}\n` +
+// Hard rules first: developers skipped rules placed after the task JSON (first real project, CR-17).
+// No app isolation worktree: `pumori start-task` makes the task's worktree from the run's LOCAL branch (main, or the
+// feature branch in a feature run; unpushed plan, docs and protected tests included) and fix rounds reuse it. The
+// developer works on it by absolute path, so no cd + git chains and no writes into another session's worktree.
+// In a feature run every pumori command runs from the feature's checkout (C), never from the human's.
+const devPrompt = (t, round, wt, feedback) =>
+`${round === 1 && !wt ? `Implement task ${t.id} (milestone ${M}).` : `Fix round ${round} for task ${t.id} (milestone ${M}).`}
+
+HARD RULES (read before anything else):
+1. First command, exactly: ${C(`pumori start-task ${t.id}`)}
+   It creates or reuses YOUR worktree and prints its absolute path ("worktree")${wt ? ` (expected: ${wt})` : ''}. Work ONLY there.
+2. Edit files with Edit/Write using absolute paths under that worktree. Never edit files in ${HOME ? 'any other checkout' : 'the main checkout'}.
+3. Git only as \`git -C <your worktree> ...\` (status, add, commit, diff, log, rebase ${BASE}). Never cd before git.
+   Never git merge, reset --hard, checkout/switch ${BASE}, branch -D or push.
+4. Run checks with \`${C(`pumori task-verify ${t.id}`)}\` (task tests), \`${C(`pumori task-verify ${t.id} --quick`)}\` (types and lint),
+   or \`${C(`pumori task-verify ${t.id} <file>...`)}\`. Never run the whole suite.
+5. If a permission prompt, safety classifier or app guard refuses an action you need, do NOT try another way
+   around it: stop, commit what you have, and return with "denied" saying what was refused.
+6. Finish: commit with git -C, then \`${C(`pumori handoff ${t.id}`)}\` with your handoff JSON on stdin. Return the JSON.
+${t.sync ? `7. This is a SYNC task: start-task gives you a worktree with the base branch's merge in progress (conflict markers in
+   place) or already merged. Resolve it exactly as the task description says, then \`git -C <your worktree> commit --no-edit\`.\n` : ''}` +
   (feedback ? `\nFeedback to address (all BLOCK items, gate errors):\n${feedback}\n` : '') +
-  `\nFollow your playbook: pumori start-task ${t.id} → build until the task tests pass → commit → pumori handoff ${t.id}.`
+  `\nTask JSON:\n${JSON.stringify(t, null, 2)}\n` +
+  `\nOtherwise follow your playbook (read, build test by test, handoff).`
 
 const reviewPrompt = (t, dev, prior) => `Review task ${t.id} (milestone ${M}).
 Branch: ${dev.branch}
@@ -92,9 +109,8 @@ ${JSON.stringify(t, null, 2)}
 Developer handoff:
 ${JSON.stringify(dev, null, 2)}
 ${prior ? `Your previous findings (check they are fixed; rule once on any pushback):\n${prior}` : ''}
-Run pumori commands from ${HOME || 'the main checkout'}.
-Record your verdict with pumori record review ${t.id}. If the verdict is APPROVE, immediately run \`${C(`pumori gate ${t.id}`)}\`
-(it is deterministic: test guard, merge, verify) and put its JSON output in \`gate\`. Return the verdict.`
+Read the work with \`git -C ${dev.worktree} diff ${BASE}...HEAD\`. Record your verdict with \`${C(`pumori record review ${t.id}`)}\` and return it.
+Do NOT run \`pumori gate\`: the workflow runs it once after an APPROVE.`
 
 const fmtFindings = r => (r.findings || []).map(f => `- [${f.severity}] ${f.file || ''}:${f.line || ''} ${f.trigger || ''} → ${f.consequence || ''}. Fix: ${f.fix || ''}`).join('\n')
 
@@ -102,19 +118,15 @@ async function buildTask(t) {
   const tf = await testsFirst(t)
   if (!tf.ok) return { task: t.id, status: 'tests_rejected', why: tf.why }
   let wt = t.resume_worktree || null, prior = null, lastDev = null
-  if (!wt && t.worktree_mode === 'cli') {
-    // feature mode: the CLI cuts the task branch from the feature branch (never from main / the human's checkout)
-    const w = await agent(`Run: ${C(`pumori task-worktree ${t.id}`)}`, { label: `worktree:${t.id}`, phase: 'Build', agentType: 'pumori:gatekeeper', schema: WT })
-    if (!w || !w.ok || !w.worktree) return { task: t.id, status: 'env_blocked', why: 'could not create the task worktree: ' + JSON.stringify(w).slice(0, 400) }
-    wt = w.worktree
-  }
   let feedback = t.conductor_instruction ? `Conductor instruction for this attempt: ${t.conductor_instruction}` : null
   for (let round = 1; round <= CAP; round++) {
     const dev = await agent(devPrompt(t, round, wt, feedback), {
       label: `${(t.area || 'dev').slice(0, 8)}:${t.id}:r${round}`, phase: 'Build', agentType: t.dev_agent || 'pumori:developer', schema: DEV,
-      ...(wt || t.worktree_mode === 'cli' ? {} : { isolation: 'worktree' }),
+      // never isolation: 'worktree' here: start-task makes the task worktree (0.8.2 left this in for round 1)
     })
     if (!dev) { feedback = 'previous developer run died; start again'; continue }
+    if (dev.denied) return { task: t.id, status: 'needs_human', stage: 'denied', why: dev.denied, worktree: dev.worktree || wt,
+      note: 'a permission, safety or app guard refused the developer; not retried. Decide, then rerun the task.' }
     lastDev = dev
     wt = dev.worktree || wt
     if (!dev.tests_pass) { feedback = `Task tests are still failing after your round. Not done: ${dev.not_done || '?'}`; continue }
@@ -126,25 +138,34 @@ async function buildTask(t) {
     if (rv.verdict === 'NEEDS_HUMAN') return { task: t.id, status: 'needs_human', review: rv }
     if (rv.verdict === 'CHANGES') { prior = fmtFindings(rv); feedback = prior; continue }
 
-    // the reviewer runs the gate right after approving (one fewer hand-off); fall back to the gatekeeper
-    const gate = (rv.gate && typeof rv.gate.ok === 'boolean') ? rv.gate
-      : await agent(`Run: ${C(`pumori gate ${t.id}`)}`, { label: `gate:${t.id}:r${round}`, phase: 'Gate', agentType: 'pumori:gatekeeper', schema: GATE })
+    // one gate run by the gatekeeper, never by the reviewer
+    const gate = await agent(`Run: ${C(`pumori gate ${t.id}`)}`, { label: `gate:${t.id}:r${round}`, phase: 'Gate', agentType: 'pumori:gatekeeper', schema: GATE })
     if (gate && gate.ok) return { task: t.id, status: 'passed', rounds: round, scope_warnings: gate.scope_warnings || [] }
-    // main is dirty or not on main: not the developer's fault and a new round can't fix it (P3 v02 burned 10 rounds).
-    // Retry the gate once (the next gate auto-commits team notes), then hand it to the orchestrator.
+    // refused by a permission prompt or safety classifier: never retried (T207/T208 were reverted after a retry)
+    if (!gate || gate.denied) {
+      return { task: t.id, status: 'needs_human', stage: 'denied', why: gate ? gate.why : 'gatekeeper returned nothing',
+        note: 'code is approved; the gate was refused or did not run. Not retried. Decide, then run pumori gate ' + t.id }
+    }
     // main is red / breaker open: a retry can't help; hand it to the orchestrator at once (it adds one fixes_main task)
-    if (gate && (gate.stage === 'main-red' || gate.stage === 'circuit-open')) {
+    if (gate.stage === 'main-red' || gate.stage === 'circuit-open') {
       return { task: t.id, status: 'env_blocked', stage: gate.stage, why: gate.why, output: (gate.output || '').slice(-1500),
         note: 'code is approved; once a fixes_main task lands, run pumori gate ' + t.id }
     }
-    if (gate && (gate.environment || gate.stage === 'main-clean' || gate.stage === 'main-branch')) {
-      const again = await agent(`Run: ${C(`pumori gate ${t.id}`)}`, { label: `gate:${t.id}:env-retry`, phase: 'Gate', agentType: 'pumori:gatekeeper', schema: GATE })
-      if (again && again.ok) return { task: t.id, status: 'passed', rounds: round, scope_warnings: again.scope_warnings || [] }
-      return { task: t.id, status: 'env_blocked', why: (again || gate).why, note: 'code is approved; clean main, then run pumori gate ' + t.id }
+    // the run's checkout is dirty, or moved during the gate: not the developer's fault and a new round can't fix it
+    // (P3 v02 burned 10 rounds). Retry once only for those two (the next gate auto-commits team notes; a moved
+    // checkout just needs a fresh merge), then hand it to the orchestrator.
+    if (gate.environment || gate.stage === 'main-clean' || gate.stage === 'main-branch') {
+      if (gate.stage === 'main-clean' || gate.stage === 'home-moved') {
+        const again = await agent(`Run: ${C(`pumori gate ${t.id}`)}`, { label: `gate:${t.id}:env-retry`, phase: 'Gate', agentType: 'pumori:gatekeeper', schema: GATE })
+        if (again && again.ok) return { task: t.id, status: 'passed', rounds: round, scope_warnings: again.scope_warnings || [] }
+        if (!again || again.denied) return { task: t.id, status: 'needs_human', stage: 'denied', why: again ? again.why : 'no result', note: 'not retried' }
+        return { task: t.id, status: 'env_blocked', stage: again.stage, why: again.why, note: `code is approved; clean ${BASE}, then run pumori gate ` + t.id }
+      }
+      return { task: t.id, status: 'env_blocked', stage: gate.stage, why: gate.why, note: `code is approved; fix ${BASE}, then run pumori gate ` + t.id }
     }
     feedback = `pumori gate failed at stage "${gate?.stage}": ${gate?.why}\n${(gate?.output || '').slice(-2500)}` +
-      (gate?.stage === 'merge' ? `\nRebase your branch on ${args.base_branch || 'main'} (git rebase ${args.base_branch || 'main'}), resolve conflicts, re-verify, commit, hand off.` : '') +
-      (gate?.stage === 'stale-branch' ? '\nYour branch carries other tasks\' merges. Ask for a fresh worktree: report it in not_done.' : '')
+      (gate?.stage === 'merge' ? `\nRebase your branch on ${BASE} (git -C <your worktree> rebase ${BASE}), resolve conflicts, re-verify, commit, hand off.` : '') +
+      (gate?.stage === 'stale-branch' ? '\nYour branch carries other tasks\' merges: say so in not_done; the orchestrator restarts the task from a fresh branch.' : '')
     prior = null // a new head sha always needs a fresh review
   }
   const c = await agent(`Mode: unstick. Task ${t.id} did not converge in ${CAP} rounds.

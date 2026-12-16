@@ -2,6 +2,38 @@
 
 Findings from real runs. Fix, then re-run the benchmark to confirm.
 
+## 0.8.3 (2026-12-11): really no app worktree on round 1; empty rounds don't count
+
+- 0.8.2 still passed `isolation: 'worktree'` to the developer on round 1, so the first real run built in an app
+  worktree and left the Pumori-made one unused. Removed: every round now uses `pumori start-task`'s worktree.
+- A round that ends with no commit and no handoff (refused by a guard, agent died) is reused by the next
+  `start-task` instead of counting against the round cap. Tested: three empty starts stay round 1; a commit or
+  a handoff moves to the next round.
+
+## 0.8.2 (2026-12-11): task worktrees made by Pumori, one gate run, no retry after a refusal
+
+The desktop app now refuses an agent that writes into another session's worktree under `.claude/worktrees`, or
+that changes directory before running git. On the first real project (CR-17) a task stopped 5 times with nothing
+merged. App isolation worktrees also branch from `origin/main`, so developers started without the unpushed plan
+and protected tests.
+
+- `pumori start-task <task>` run from the main checkout creates (or reuses) the task's worktree at
+  `.pumori/runtime/wt/<task>` on branch `pumori/<task>`, from **local** `main`. Fix rounds reuse it. The gate
+  removes it after the merge; a conductor `revert` removes it so the next round starts fresh. Developer desks
+  already in their own worktree keep the old behaviour.
+- Developers run without app isolation and work by absolute path: Edit/Write under the worktree,
+  `git -C <worktree> ...`, `pumori task-verify <task> [files|--quick]` (new) for checks, `pumori handoff` from
+  anywhere. The stop hook finds the task through the agent's transcript.
+- The developer prompt puts the hard rules first, before the task JSON.
+- The reviewer never runs the gate. The gatekeeper runs `pumori gate` once after APPROVE. A refusal by a
+  permission prompt, safety classifier or app guard (developer `denied`, gatekeeper `denied`) returns
+  `needs_human` and is never retried. The environment retry now happens only for a dirty main.
+- Hook: `git merge-base` is allowed (it was refused as a merge), and the rules now see through `git -C <dir>`.
+
+Tested on a scratch project: worktree from local main with a local-only commit, red then green `task-verify`,
+handoff and gate from the main checkout, reuse on round 2, cleanup after merge, revert, stop hook, and 16 hook
+cases. Not yet run with real agents under the app's guards.
+
 ## 0.7.0 (2026-11-12): public release, neutral look, brands
 
 - **Neutral default look.** The template's colours moved to one file, `apps/web/app/theme.css`: neutral surfaces, hairline
@@ -551,6 +583,12 @@ merged into an integration branch (`claude/bakery-loop`) by the owner. Pumori co
 owns `main`, the main checkout and the whole repo. That is what feature mode fixes.
 
 ## 0.9.0 (2026-12-16): feature mode, and the Market Street fixes
+
+Built on 0.8.3. 0.8.2's Pumori-made task worktrees (`start-task` from the run's checkout) now serve both modes: in a
+feature run they branch from the feature branch as `pumori/<slug>--<task>` under the feature's git-excluded runtime,
+a SYNC task's worktree starts mid-merge, and `pumori task-worktree` only creates the worktree without a round. The
+workflow no longer has a separate CLI worktree step; every pumori command in the dev, reviewer and gate prompts runs
+from the run's checkout.
 
 **Feature mode** (`/pumori:feature`, `pumori feature …`): build one complete feature in an existing repository that
 other people (or other feature runs) change at the same time, without human intervention.

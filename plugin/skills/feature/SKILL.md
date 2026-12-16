@@ -15,7 +15,7 @@ touches nothing else until it is delivered.**
 |---|---|
 | Owns `main` and the main checkout | Owns branch `pumori/<slug>` and checkout `.claude/worktrees/pumori-<slug>` (the **home**) |
 | State in `.pumori/` | State in `.pumori/features/<slug>/` (the **Pumori dir**); runtime state is git-excluded |
-| Tasks branch from `main` | Tasks branch from the feature branch (`pumori task-worktree`), never from the human's checkout |
+| Tasks branch from `main` | Tasks branch from the feature branch (`pumori start-task` makes them under the feature's runtime), never from the human's checkout |
 | One run per repo | Several feature runs at once, each in its own session |
 | `pumori release` | `pumori feature finish` (final sync, full verify, HANDOFF, delivery) |
 
@@ -78,8 +78,8 @@ Agents mode (background workflows) unless the human asked for desks.
 - Loop on `cd <home> && pumori next --json` exactly as the factory's build loop says, with these additions:
   - **build** → workflow `pumori:build-wave` with `{"milestone": <m>, "home": "<home>", "base_branch": "<branch>",
     "round_cap": …, "max_parallel": …, "rolling": true}`. **Leave `wave` out**: the workflow reads the buildable tasks
-    itself (`pumori ready`), so you never paste task JSON. Wave items carry `worktree_mode: "cli"`: the workflow makes
-    each task's worktree with `pumori task-worktree`, cut from the feature branch.
+    itself (`pumori ready`), so you never paste task JSON. Each developer's `pumori start-task` (run from `<home>`)
+    makes the task's worktree, branched from the feature branch as `pumori/<slug>--<task>`.
   - `next` may carry a `sync` object: `pumori next` merges the base's new commits into the feature branch every ~10
     min when they merge cleanly and keep the checks green (say so in one line: "synced with <base>: 3 new commits").
     If they conflict, or break the checks, it adds a **`SYNC-<n>` task** instead; it shows up in the next build wave
